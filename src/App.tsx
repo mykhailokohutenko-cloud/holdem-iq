@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Card, HandState, PlayerAction } from './engine/types';
+import type { AllInKind, Card, HandState, PlayerAction } from './engine/types';
 import {
   type AppLocale,
   detectInitialLocale,
@@ -16,23 +16,22 @@ import { PokerTable } from './ui/PokerTable';
 import { TopVerdictAndCards } from './ui/TopVerdictAndCards';
 
 export type PulseThemeId =
-  | 'graphite-emerald'
-  | 'obsidian-prism'
-  | 'burgundy-brown'
   | 'espresso-oak'
+  | 'graphite-emerald'
+  | 'burgundy-brown'
   | 'pastel-sand'
   | 'pastel-sage';
 
 const PULSE_THEME_OPTIONS: ReadonlyArray<{
   id: PulseThemeId;
   labelKey: TranslationKey;
+  bgHex: string;
 }> = [
-  { id: 'graphite-emerald', labelKey: 'themeGraphite' },
-  { id: 'obsidian-prism', labelKey: 'themeObsidian' },
-  { id: 'burgundy-brown', labelKey: 'themeBurgundy' },
-  { id: 'espresso-oak', labelKey: 'themeEspresso' },
-  { id: 'pastel-sand', labelKey: 'themeSand' },
-  { id: 'pastel-sage', labelKey: 'themeSage' },
+  { id: 'espresso-oak', labelKey: 'themeEspresso', bgHex: '#18110D' },
+  { id: 'graphite-emerald', labelKey: 'themeGraphite', bgHex: '#0E1311' },
+  { id: 'burgundy-brown', labelKey: 'themeBurgundy', bgHex: '#1A0F12' },
+  { id: 'pastel-sand', labelKey: 'themeSand', bgHex: '#EFEAE1' },
+  { id: 'pastel-sage', labelKey: 'themeSage', bgHex: '#E6ECE8' },
 ];
 
 function RoundCountryFlag({ locale }: { locale: AppLocale }) {
@@ -95,7 +94,7 @@ export function App() {
   const [langMenuOpen, setLangMenuOpen] = useState<boolean>(false);
   const langMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const [pulseTheme, setPulseTheme] = useState<PulseThemeId>('graphite-emerald');
+  const [pulseTheme, setPulseTheme] = useState<PulseThemeId>('espresso-oak');
   const [rainbowTrimEnabled, setRainbowTrimEnabled] = useState<boolean>(true);
   const [themeMenuOpen, setThemeMenuOpen] = useState<boolean>(false);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -137,6 +136,19 @@ export function App() {
       'data-rainbow-trim',
       rainbowTrimEnabled ? 'on' : 'off'
     );
+    const themeOpt =
+      PULSE_THEME_OPTIONS.find((opt) => opt.id === pulseTheme) ??
+      PULSE_THEME_OPTIONS[0];
+    document.documentElement.style.backgroundColor = themeOpt.bgHex;
+    document.body.style.backgroundColor = themeOpt.bgHex;
+
+    let metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (!metaTheme) {
+      metaTheme = document.createElement('meta');
+      metaTheme.setAttribute('name', 'theme-color');
+      document.head.appendChild(metaTheme);
+    }
+    metaTheme.setAttribute('content', themeOpt.bgHex);
   }, [pulseTheme, rainbowTrimEnabled]);
 
   useEffect(() => {
@@ -253,9 +265,17 @@ export function App() {
   }, []);
 
   const handleRecordAction = useCallback(
-    (seatIndex: number, action: PlayerAction) => {
+    (
+      seatIndex: number,
+      action: PlayerAction,
+      allInKind?: AllInKind | null
+    ) => {
       setAwaitingFirstPostResetPick(false);
-      store.recordPlayerAction({ seatIndex, action });
+      store.recordPlayerAction({
+        seatIndex,
+        action,
+        allInKind: action === 'ALL_IN' ? (allInKind ?? 'deliberate') : null,
+      });
     },
     [store]
   );
@@ -330,12 +350,18 @@ export function App() {
       isShowdownArg?: boolean,
       revealedArg?: Record<number, Card[]>
     ) => {
+      const remainingActiveSeats = Object.values(snapshot.hand.participants)
+        .filter((p) => (p.status ?? 'active') === 'active')
+        .map((p) => p.seatIndex);
+
       const winners =
         winnerSeatIndicesArg && winnerSeatIndicesArg.length > 0
           ? winnerSeatIndicesArg
           : selectedWinners.length > 0
             ? selectedWinners
-            : [snapshot.engine.positions.btn];
+            : remainingActiveSeats.length === 1
+              ? remainingActiveSeats
+              : [];
       const showdown = isShowdownArg ?? isShowdownMode;
 
       const normalizedRevealed: Record<number, Card[]> = {};
@@ -375,7 +401,7 @@ export function App() {
       isShowdownMode,
       revealedCardsBySeat,
       selectedWinners,
-      snapshot.engine.positions.btn,
+      snapshot.hand.participants,
       store,
     ]
   );
@@ -399,7 +425,7 @@ export function App() {
   const activeWinners = useMemo(() => selectedWinners, [selectedWinners]);
   const currentThemeLabel = useMemo(() => {
     const found = PULSE_THEME_OPTIONS.find((opt) => opt.id === pulseTheme);
-    return t(found?.labelKey ?? 'themeGraphite');
+    return t(found?.labelKey ?? 'themeEspresso');
   }, [pulseTheme, t]);
 
   const currentLocaleOption = useMemo(() => {
@@ -415,8 +441,10 @@ export function App() {
       style={{
         backgroundColor: 'var(--op-bg-base)',
         color: 'var(--op-text-primary)',
+        paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
       }}
-      className={`min-h-screen overflow-x-hidden px-3 py-4 transition-colors duration-200 sm:px-5 ${
+      className={`min-h-screen overflow-x-hidden px-3 transition-colors duration-200 sm:px-5 ${
         rainbowTrimEnabled ? '' : 'op-glow-disabled'
       }`}
     >
@@ -637,11 +665,9 @@ export function App() {
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch">
           <div className="min-w-0 space-y-4 lg:col-span-7">
-            <PulseGradientFrame
-              mode="pulse"
-              pulseKey={`${snapshot.hand.handId}-${snapshot.hand.street}-${snapshot.engine.verdict.action}`}
-            >
+            <PulseGradientFrame mode="ambient">
               <TopVerdictAndCards
+                key={snapshot.hand.handId}
                 locale={locale}
                 session={snapshot.session}
                 hand={snapshot.hand}

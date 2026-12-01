@@ -135,9 +135,7 @@ function buildFallbackMatrix13x13(
   const myA = hand.myCards[0];
   const myB = hand.myCards[1];
   const myPairKey =
-    myA && myB
-      ? `${myA[0]}${myB[0]}${myA[1] === myB[1] ? 's' : 'o'}`
-      : null;
+    myA && myB ? `${myA[0]}${myB[0]}${myA[1] === myB[1] ? 's' : 'o'}` : null;
 
   const raises = engine.raisesOnStreet ?? 0;
   const nAiOpp = engine.nAiOpp ?? 0;
@@ -1130,7 +1128,10 @@ export function InsightsAndMatrix({
                     {seatRoster
                       .filter((p) => !p.isMe && p.status === 'active')
                       .map((p) => {
-                        const pair = revealedCardsBySeat[p.seatIndex] ?? [null, null];
+                        const pair = revealedCardsBySeat[p.seatIndex] ?? [
+                          null,
+                          null,
+                        ];
                         return (
                           <div
                             key={p.playerId}
@@ -1181,7 +1182,8 @@ export function InsightsAndMatrix({
                             style={{ color: 'var(--op-accent-gold)' }}
                             className="truncate font-bold"
                           >
-                            {revealedSeatLabelClean} {revealPickerSeat.seatIndex + 1}
+                            {revealedSeatLabelClean}{' '}
+                            {revealPickerSeat.seatIndex + 1}
                           </span>
                           <button
                             type="button"
@@ -1229,7 +1231,8 @@ export function InsightsAndMatrix({
 
                         <div className="grid grid-cols-4 gap-1.5">
                           {SUITS.map((suit) => {
-                            const candidate = `${revealPickerSeat.rank}${suit}` as Card;
+                            const candidate =
+                              `${revealPickerSeat.rank}${suit}` as Card;
                             const taken = usedCardsSet.has(candidate);
                             return (
                               <button

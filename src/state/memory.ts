@@ -29,15 +29,13 @@ const MEMORY_CONSTANTS = {
   M_FLOP: 6,
   M_ACT: 8,
   M_SD: 4,
+  FORCED_ALL_IN_WEIGHT: 0.35,
 } as const;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-/**
- * Создаёт начальную запись памяти игрока за сессию.
- */
 export function createInitialPlayerMemory(
   playerId: string,
   name: string
@@ -62,11 +60,6 @@ export function createInitialPlayerMemory(
   };
 }
 
-/**
- * Оценивает нормированное качество вскрытой руки q_rev ∈ [-1, +1]
- * по вскрытым картам (0, 1 или 2 карты) и финальному борду (если их вместе >= 5 карт).
- * Если карт нет или их недостаточно для оценки комбинации, возвращает 0.
- */
 export function scoreRevealedHand(
   revealedCards: readonly Card[] | undefined,
   boardCards: readonly Card[] | undefined,
@@ -103,13 +96,12 @@ export function scoreRevealedHand(
     return clamp(baseQ + winAdjust, -1, 1);
   }
 
-  // Если на шоудауне указаны только 1-2 карты без полного 5+ карточного набора
   const rankOrder = '23456789TJQKA';
   let sumNorm = 0;
   for (const card of revealedCards) {
     const idx = rankOrder.indexOf(card[0] ?? '2');
     const r = idx >= 0 ? idx + 2 : 2;
-    sumNorm += (r - 8) / 6; // ~ [-1, +1]
+    sumNorm += (r - 8) / 6;
   }
   const avgCard = sumNorm / revealedCards.length;
   const isPocketPair =
@@ -117,10 +109,6 @@ export function scoreRevealedHand(
   return clamp(avgCard * 0.6 + (isPocketPair ? 0.2 : 0), -1, 1);
 }
 
-/**
- * Пересчитывает байесовски сглаженный профиль phi ∈ [-1, +1] и styleTag игрока.
- * При отсутствии наблюдений возвращает phi = 0 и 'NEUTRAL'.
- */
 export function recomputePlayerProfile(mem: PlayerMemory): {
   phi: number;
   styleTag: PlayerStyleTag;
@@ -172,10 +160,6 @@ export function recomputePlayerProfile(mem: PlayerMemory): {
   return { phi, styleTag };
 }
 
-/**
- * Обновляет память всех игроков за сессию при завершении раздачи / шоудауна
- * и возвращает запись шоудауна (которая хранится отдельно от knownDeadCards следующей раздачи).
- */
 export function applyHandCompletionToMemory(
   playersById: Record<string, PlayerMemory>,
   seats: readonly SeatConfig[],
@@ -184,7 +168,7 @@ export function applyHandCompletionToMemory(
   updatedPlayers: Record<string, PlayerMemory>;
   showdownRecord: ShowdownRecord;
 } {
-  const { GAMMA_MEM, GAMMA_SD } = MEMORY_CONSTANTS;
+  const { GAMMA_MEM, GAMMA_SD, FORCED_ALL_IN_WEIGHT } = MEMORY_CONSTANTS;
   const updatedPlayers: Record<string, PlayerMemory> = {};
 
   for (const [id, mem] of Object.entries(playersById)) {
@@ -209,9 +193,14 @@ export function applyHandCompletionToMemory(
   const endOrder = streetRankOrder[completion.endStreet];
 
   for (const participant of Object.values(completion.participants)) {
-    if (participant.status === 'sittingOut') continue;
+    if (
+      participant.status === 'sittingOut' ||
+      participant.status === 'eliminated'
+    ) {
+      continue;
+    }
     const seatCfg = seatToConfig.get(participant.seatIndex);
-    if (seatCfg?.isMe) continue; // Память ведётся по оппонентам (кроме «Я»)
+    if (seatCfg?.isMe) continue;
 
     const playerId =
       participant.playerId || seatCfg?.playerId || `seat-${participant.seatIndex}`;
@@ -220,7 +209,6 @@ export function applyHandCompletionToMemory(
     const prev =
       updatedPlayers[playerId] ?? createInitialPlayerMemory(playerId, name);
 
-    // 1. EWMA-затухание накопителей сессии (gamma_mem = 0.985)
     const nHandsDecayed = prev.nHandsDecayed * GAMMA_MEM + 1;
     let nFlopDecayed = prev.nFlopDecayed * GAMMA_MEM;
     let nTurnDecayed = prev.nTurnDecayed * GAMMA_MEM;
@@ -247,13 +235,15 @@ export function applyHandCompletionToMemory(
     if (reachedTurn) nTurnDecayed += 1;
     if (reachedRiver) nRiverDecayed += 1;
 
-    // 2. Учёт событий игрока в завершённой раздаче
     for (const ev of completion.events) {
       if (ev.playerId !== playerId && ev.seatIndex !== participant.seatIndex) {
         continue;
       }
       if (ev.action === 'RAISE') {
         nRaiseDecayed += 1;
+      } else if (ev.action === 'ALL_IN') {
+        nRaiseDecayed +=
+          ev.allInKind === 'forced' ? FORCED_ALL_IN_WEIGHT : 1;
       } else if (ev.action === 'CHECK_CALL') {
         nCcDecayed += 1;
       } else if (ev.action === 'FOLD') {
@@ -278,10 +268,10 @@ export function applyHandCompletionToMemory(
       }
     }
 
-    // 3. Шоудаун, победы и вскрытые карты (gamma_sd = 0.95)
     const isWinner = winnersSet.has(participant.seatIndex);
     const nShowdownsTotal =
-      prev.nShowdownsTotal + (isShowdown && participant.status === 'active' ? 1 : 0);
+      prev.nShowdownsTotal +
+      (isShowdown && participant.status === 'active' ? 1 : 0);
     const nWinsTotal = prev.nWinsTotal + (isWinner ? 1 : 0);
     let nRevDecayed = prev.nRevDecayed;
     let sQDecayed = prev.sQDecayed;

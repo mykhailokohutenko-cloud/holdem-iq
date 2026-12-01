@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AllInKind,
   EngineOutput,
   HandParticipant,
   HandState,
@@ -27,7 +28,11 @@ export interface PokerTableProps {
   firstActionSeatAfterReset?: number | null;
   onConsumeFirstPostResetPick?: () => void;
   onConsumePostResetFocus?: () => void;
-  onRecordAction: (seatIndex: number, action: PlayerAction) => void;
+  onRecordAction: (
+    seatIndex: number,
+    action: PlayerAction,
+    allInKind?: AllInKind | null
+  ) => void;
   onSetButtonSeat: (seatIndex: number) => void;
   onSetMySeat: (seatIndex: number) => void;
   onEliminatePlayer: (seatIndex: number) => void;
@@ -82,6 +87,8 @@ export function PokerTable({
   const t = (key: TranslationKey) => translate(locale, key);
 
   const [selectedSeat, setSelectedSeat] = useState<number | null>(null);
+  const [allInKindChoice, setAllInKindChoice] =
+    useState<AllInKind>('deliberate');
   const [roundClosedBeforeNextBoard, setRoundClosedBeforeNextBoard] =
     useState(false);
   const [btnPulse, setBtnPulse] = useState(false);
@@ -96,8 +103,8 @@ export function PokerTable({
     if (prevBtnRef.current !== engine.positions.btn) {
       prevBtnRef.current = engine.positions.btn;
       setBtnPulse(true);
-      const t = window.setTimeout(() => setBtnPulse(false), 380);
-      return () => window.clearTimeout(t);
+      const timer = window.setTimeout(() => setBtnPulse(false), 380);
+      return () => window.clearTimeout(timer);
     }
   }, [engine.positions.btn]);
 
@@ -107,28 +114,15 @@ export function PokerTable({
     const boardChanged = hand.boardCards.length !== prevBoardLenRef.current;
     const handResetOrNew = hand.events.length < prevEventsLenRef.current;
 
-    if (handChanged) {
-      prevHandIdRef.current = hand.handId;
-      prevStreetRef.current = hand.street;
-      prevBoardLenRef.current = hand.boardCards.length;
-      prevEventsLenRef.current = hand.events.length;
-      setSelectedSeat(null);
-      setRoundClosedBeforeNextBoard(false);
-      return;
-    }
-
-    if (streetChanged || boardChanged || handResetOrNew) {
-      prevStreetRef.current = hand.street;
-      prevBoardLenRef.current = hand.boardCards.length;
-      prevEventsLenRef.current = hand.events.length;
-      setSelectedSeat(null);
-      setRoundClosedBeforeNextBoard(false);
-      return;
-    }
-
     prevStreetRef.current = hand.street;
     prevBoardLenRef.current = hand.boardCards.length;
     prevEventsLenRef.current = hand.events.length;
+
+    if (handChanged || streetChanged || boardChanged || handResetOrNew) {
+      prevHandIdRef.current = hand.handId;
+      setSelectedSeat(null);
+      setRoundClosedBeforeNextBoard(false);
+    }
   }, [hand.boardCards.length, hand.events.length, hand.handId, hand.street]);
 
   const nonEliminatedCount = useMemo(() => {
@@ -175,6 +169,7 @@ export function PokerTable({
     if (
       hand.street === 'Pre' &&
       firstActionSeatAfterReset !== null &&
+      firstActionSeatAfterReset !== undefined &&
       canActInCurrentRound(firstActionSeatAfterReset, participantsOverride)
     ) {
       return firstActionSeatAfterReset;
@@ -278,9 +273,20 @@ export function PokerTable({
     setSelectedSeat(seatIndex);
   }
 
-  function handleActionClick(seatIndex: number, action: PlayerAction) {
+  function handleActionClick(
+    seatIndex: number,
+    action: PlayerAction,
+    explicitAllInKind?: AllInKind | null
+  ) {
     if (!canActInCurrentRound(seatIndex)) {
       return;
+    }
+
+    const resolvedAllInKind: AllInKind | null =
+      action === 'ALL_IN' ? (explicitAllInKind ?? allInKindChoice) : null;
+
+    if (resolvedAllInKind) {
+      setAllInKindChoice(resolvedAllInKind);
     }
 
     const prevPart = hand.participants[seatIndex] ?? {
@@ -293,13 +299,23 @@ export function PokerTable({
       ...hand.participants,
       [seatIndex]:
         action === 'FOLD'
-          ? { ...prevPart, status: 'folded', isAllIn: false }
+          ? { ...prevPart, status: 'folded', isAllIn: false, allInKind: null }
           : action === 'ALL_IN'
-            ? { ...prevPart, status: 'active', isAllIn: true }
-            : { ...prevPart, status: 'active' },
+            ? {
+                ...prevPart,
+                status: 'active',
+                isAllIn: true,
+                allInKind: resolvedAllInKind,
+              }
+            : {
+                ...prevPart,
+                status: 'active',
+                isAllIn: false,
+                allInKind: null,
+              },
     };
 
-    onRecordAction(seatIndex, action);
+    onRecordAction(seatIndex, action, resolvedAllInKind);
 
     if (hasRoundCompletedAfterAction(seatIndex, action, nextParticipants)) {
       setRoundClosedBeforeNextBoard(true);
@@ -340,6 +356,8 @@ export function PokerTable({
   const activeCanAct =
     selectedSeat !== null && canActInCurrentRound(selectedSeat);
 
+  const isFacingRaise = engine.turnContext.facingRaise === 1;
+
   const canMarkWinnerHere =
     selectedSeat !== null &&
     activeStatus !== 'eliminated' &&
@@ -358,6 +376,7 @@ export function PokerTable({
     const isEliminated = status === 'eliminated';
     const isFolded = status === 'folded';
     const isAllIn = Boolean(participant?.isAllIn && status === 'active');
+    const isForcedAllIn = Boolean(isAllIn && participant?.allInKind === 'forced');
     const isMe = Boolean(seatCfg?.isMe || hand.mySeat === seatIndex);
     const isBtn = engine.positions.btn === seatIndex;
     const isSb = engine.positions.sb === seatIndex;
@@ -367,8 +386,7 @@ export function PokerTable({
 
     const playerId =
       seatCfg?.playerId ?? participant?.playerId ?? `seat-${seatIndex}`;
-    const insight: PlayerInsightUI | undefined =
-      engine.playerInsights[playerId];
+    const insight: PlayerInsightUI | undefined = engine.playerInsights[playerId];
     const mem = session.players[playerId];
     const styleTag: PlayerStyleTag =
       insight?.styleTag ?? mem?.styleTag ?? 'NEUTRAL';
@@ -383,40 +401,47 @@ export function PokerTable({
       .reverse()
       .find((ev) => ev.seatIndex === seatIndex);
 
-    const cardSolidStyle = isAllIn
-      ? {
-          backgroundColor: 'var(--op-btn-surface)',
-          borderColor: 'var(--op-accent-gold)',
-          color: 'var(--op-text-primary)',
-          boxShadow: '0 0 0 1px var(--op-accent-gold)',
-        }
-      : isEliminated
+    const cardSolidStyle =
+      isAllIn && !isForcedAllIn
         ? {
-            backgroundColor: 'var(--op-bg-base)',
-            borderColor: 'var(--op-border-subtle)',
-            color: 'var(--op-text-muted)',
+            backgroundColor: 'var(--op-btn-surface)',
+            borderColor: 'var(--op-accent-gold)',
+            color: 'var(--op-text-primary)',
+            boxShadow: '0 0 0 1px var(--op-accent-gold)',
           }
-        : isWinner
+        : isForcedAllIn
           ? {
               backgroundColor: 'var(--op-bg-elevated)',
-              borderColor: 'var(--op-accent-primary)',
-              boxShadow: '0 0 0 1px var(--op-accent-primary)',
+              borderColor: 'var(--op-border-subtle)',
+              color: 'var(--op-text-secondary)',
             }
-          : isSelected
+          : isEliminated
             ? {
-                backgroundColor: 'var(--op-bg-elevated)',
-                borderColor: 'var(--op-border-active)',
-                boxShadow: '0 0 0 1px var(--op-border-active)',
+                backgroundColor: 'var(--op-bg-base)',
+                borderColor: 'var(--op-border-subtle)',
+                color: 'var(--op-text-muted)',
               }
-            : isMe
+            : isWinner
               ? {
                   backgroundColor: 'var(--op-bg-elevated)',
-                  borderColor: 'var(--op-accent-gold)',
+                  borderColor: 'var(--op-accent-primary)',
+                  boxShadow: '0 0 0 1px var(--op-accent-primary)',
                 }
-              : {
-                  backgroundColor: 'var(--op-bg-elevated)',
-                  borderColor: 'var(--op-border-subtle)',
-                };
+              : isSelected
+                ? {
+                    backgroundColor: 'var(--op-bg-elevated)',
+                    borderColor: 'var(--op-border-active)',
+                    boxShadow: '0 0 0 1px var(--op-border-active)',
+                  }
+                : isMe
+                  ? {
+                      backgroundColor: 'var(--op-bg-elevated)',
+                      borderColor: 'var(--op-accent-gold)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-bg-elevated)',
+                      borderColor: 'var(--op-border-subtle)',
+                    };
 
     return (
       <button
@@ -485,7 +510,9 @@ export function PokerTable({
             </span>
           ) : isAllIn ? (
             <span
-              style={{ color: 'var(--op-accent-gold)' }}
+              style={{
+                color: 'var(--op-accent-gold)',
+              }}
               className="font-black tracking-wide"
             >
               ALL-IN
@@ -768,53 +795,145 @@ export function PokerTable({
             </button>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {(['FOLD', 'CHECK_CALL', 'RAISE', 'ALL_IN'] as const).map((act) => (
-              <button
-                key={act}
-                type="button"
-                disabled={!activeCanAct}
-                onClick={() => handleActionClick(selectedSeat, act)}
-                style={
-                  !activeCanAct
-                    ? {
-                        backgroundColor: 'var(--op-bg-base)',
-                        borderColor: 'var(--op-border-subtle)',
-                        color: 'var(--op-text-muted)',
-                      }
-                    : act === 'ALL_IN'
-                      ? {
-                          backgroundColor: 'var(--op-accent-gold-soft)',
-                          borderColor: 'var(--op-accent-gold)',
-                          color: 'var(--op-accent-gold)',
-                        }
-                      : act === 'FOLD'
-                        ? {
-                            backgroundColor: 'var(--op-bg-surface)',
-                            borderColor: 'var(--op-accent-fold)',
-                            color: 'var(--op-accent-fold)',
-                          }
-                        : act === 'RAISE'
-                          ? {
-                              backgroundColor: 'var(--op-bg-surface)',
-                              borderColor: 'var(--op-accent-primary)',
-                              color: 'var(--op-accent-primary)',
-                            }
-                          : {
-                              backgroundColor: 'var(--op-bg-surface)',
-                              borderColor: 'var(--op-accent-call)',
-                              color: 'var(--op-accent-call)',
-                            }
-                }
-                className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
-                  !activeCanAct
-                    ? 'cursor-not-allowed opacity-40'
-                    : 'hover:brightness-110'
-                }`}
-              >
-                {translatePlayerAction(locale, act)}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={!activeCanAct}
+              onClick={() => handleActionClick(selectedSeat, 'FOLD')}
+              style={
+                !activeCanAct
+                  ? {
+                      backgroundColor: 'var(--op-bg-base)',
+                      borderColor: 'var(--op-border-subtle)',
+                      color: 'var(--op-text-muted)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-bg-surface)',
+                      borderColor: 'var(--op-accent-fold)',
+                      color: 'var(--op-accent-fold)',
+                    }
+              }
+              className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                !activeCanAct
+                  ? 'cursor-not-allowed opacity-40'
+                  : 'hover:brightness-110'
+              }`}
+            >
+              {translatePlayerAction(locale, 'FOLD')}
+            </button>
+
+            <button
+              type="button"
+              disabled={!activeCanAct}
+              onClick={() =>
+                handleActionClick(
+                  selectedSeat,
+                  isFacingRaise ? 'CALL' : 'CHECK'
+                )
+              }
+              style={
+                !activeCanAct
+                  ? {
+                      backgroundColor: 'var(--op-bg-base)',
+                      borderColor: 'var(--op-border-subtle)',
+                      color: 'var(--op-text-muted)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-bg-surface)',
+                      borderColor: 'var(--op-accent-call)',
+                      color: 'var(--op-accent-call)',
+                    }
+              }
+              className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                !activeCanAct
+                  ? 'cursor-not-allowed opacity-40'
+                  : 'hover:brightness-110'
+              }`}
+            >
+              {isFacingRaise ? 'Колл (CALL)' : 'Чек (CHECK)'}
+            </button>
+
+            <button
+              type="button"
+              disabled={!activeCanAct}
+              onClick={() => handleActionClick(selectedSeat, 'RAISE')}
+              style={
+                !activeCanAct
+                  ? {
+                      backgroundColor: 'var(--op-bg-base)',
+                      borderColor: 'var(--op-border-subtle)',
+                      color: 'var(--op-text-muted)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-bg-surface)',
+                      borderColor: 'var(--op-accent-primary)',
+                      color: 'var(--op-accent-primary)',
+                    }
+              }
+              className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                !activeCanAct
+                  ? 'cursor-not-allowed opacity-40'
+                  : 'hover:brightness-110'
+              }`}
+            >
+              {translatePlayerAction(locale, 'RAISE')}
+            </button>
+
+            <button
+              type="button"
+              disabled={!activeCanAct}
+              onClick={() =>
+                handleActionClick(selectedSeat, 'ALL_IN', 'deliberate')
+              }
+              style={
+                !activeCanAct
+                  ? {
+                      backgroundColor: 'var(--op-bg-base)',
+                      borderColor: 'var(--op-border-subtle)',
+                      color: 'var(--op-text-muted)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-accent-gold-soft)',
+                      borderColor: 'var(--op-accent-gold)',
+                      color: 'var(--op-accent-gold)',
+                    }
+              }
+              className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-black transition ${
+                !activeCanAct
+                  ? 'cursor-not-allowed opacity-40'
+                  : 'hover:brightness-110'
+              }`}
+            >
+              ALL-IN · осознанный
+            </button>
+
+            <button
+              type="button"
+              disabled={!activeCanAct}
+              onClick={() =>
+                handleActionClick(selectedSeat, 'ALL_IN', 'forced')
+              }
+              style={
+                !activeCanAct
+                  ? {
+                      backgroundColor: 'var(--op-bg-base)',
+                      borderColor: 'var(--op-border-subtle)',
+                      color: 'var(--op-text-muted)',
+                    }
+                  : {
+                      backgroundColor: 'var(--op-bg-surface)',
+                      borderColor: 'var(--op-border-active)',
+                      color: 'var(--op-text-primary)',
+                    }
+              }
+              className={`max-w-full truncate rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                !activeCanAct
+                  ? 'cursor-not-allowed opacity-40'
+                  : 'hover:brightness-110'
+              }`}
+            >
+              ALL-IN · вынужденный
+            </button>
           </div>
 
           <div

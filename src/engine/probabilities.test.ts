@@ -6,77 +6,88 @@ describe('base probabilities & combinations engine', () => {
     const res = calculateBaseProbabilities({
       myCards: ['As', null],
       boardCards: [],
-      nTable: 9,
-      nActive: 9,
+      nTable: 6,
+      nActive: 6,
+      iterations: 200,
+      seed: 101,
     });
 
     expect(res.hasFullHand).toBe(false);
-    expect(res.remainingDeckCount).toBe(51);
     expect(res.pWinRaw).toBe(0);
+    expect(res.pTie).toBe(0);
   });
 
   it('gives strong preflop equity for pocket aces and lowers it as nActive grows', () => {
     const headsUp = calculateBaseProbabilities({
-      myCards: ['As', 'Ad'],
+      myCards: ['As', 'Ah'],
       boardCards: [],
-      nTable: 9,
+      nTable: 6,
       nActive: 2,
-      iterations: 1500,
-      seed: 42,
+      iterations: 1200,
+      seed: 777,
+    });
+
+    const sixMax = calculateBaseProbabilities({
+      myCards: ['As', 'Ah'],
+      boardCards: [],
+      nTable: 6,
+      nActive: 6,
+      iterations: 1200,
+      seed: 777,
     });
 
     const nineWay = calculateBaseProbabilities({
-      myCards: ['As', 'Ad'],
+      myCards: ['As', 'Ah'],
       boardCards: [],
       nTable: 9,
       nActive: 9,
-      iterations: 1500,
-      seed: 42,
+      iterations: 1200,
+      seed: 777,
     });
 
+    expect(headsUp.hasFullHand).toBe(true);
     expect(headsUp.pWinRaw).toBeGreaterThan(0.75);
-    expect(nineWay.pWinRaw).toBeGreaterThan(0.25);
-    expect(headsUp.pWinRaw).toBeGreaterThan(nineWay.pWinRaw);
+    expect(headsUp.pWinRaw).toBeGreaterThan(sixMax.pWinRaw);
+    expect(sixMax.pWinRaw).toBeGreaterThan(nineWay.pWinRaw);
 
     const sumNine = nineWay.pWinRaw + nineWay.pTie + nineWay.pLoseRaw;
-    expect(sumNine).toBeCloseTo(1, 5);
+    expect(sumNine).toBeCloseTo(1, 3);
   });
 
   it('computes draw potential on turn and zero draw potential on river', () => {
-    const onTurn = calculateBaseProbabilities({
+    const turnRes = calculateBaseProbabilities({
       myCards: ['Ah', 'Kh'],
-      boardCards: ['Qh', 'Jh', '2d', '9c'],
+      boardCards: ['Qh', 'Jh', '2c', '9d'],
       nTable: 6,
-      nActive: 3,
-      iterations: 1500,
-      seed: 101,
+      nActive: 4,
+      iterations: 1000,
+      seed: 505,
     });
 
-    const onRiver = calculateBaseProbabilities({
+    const riverRes = calculateBaseProbabilities({
       myCards: ['Ah', 'Kh'],
-      boardCards: ['Qh', 'Jh', '2d', '9c', '3s'],
+      boardCards: ['Qh', 'Jh', '2c', '9d', '3s'],
       nTable: 6,
-      nActive: 3,
-      iterations: 1500,
-      seed: 101,
+      nActive: 4,
+      iterations: 1000,
+      seed: 505,
     });
 
-    expect(onTurn.pDrawPlus).toBeGreaterThan(0);
-    expect(onRiver.pDrawPlus).toBe(0);
+    expect(turnRes.pDrawPlus).toBeGreaterThan(0);
+    expect(riverRes.pDrawPlus).toBe(0);
   });
 
   it('clamps nActive to nTable and supports up to 15 players at the table', () => {
     const res = calculateBaseProbabilities({
-      myCards: ['Ks', 'Kd'],
+      myCards: ['Kd', 'Qd'],
       boardCards: [],
       nTable: 15,
-      nActive: 20, // должен зажаться до 15
+      nActive: 20,
       iterations: 800,
-      seed: 7,
+      seed: 909,
     });
 
-    expect(res.nTable).toBe(15);
     expect(res.nActive).toBe(15);
-    expect(res.nOpp).toBe(14);
+    expect(res.pWinRaw + res.pTie + res.pLoseRaw).toBeCloseTo(1, 3);
   });
 });

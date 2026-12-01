@@ -21,7 +21,9 @@ export type Card = `${RankChar}${Suit}`;
 
 export type Street = 'Pre' | 'Flop' | 'Turn' | 'River' | 'Showdown';
 
-export type PlayerAction = 'FOLD' | 'CHECK_CALL' | 'RAISE' | 'ALL_IN';
+export type PlayerAction = 'FOLD' | 'CHECK' | 'CALL' | 'CHECK_CALL' | 'RAISE' | 'ALL_IN';
+
+export type AllInKind = 'deliberate' | 'forced';
 
 export type VerdictAction = 'FOLD' | 'CHECK' | 'CALL' | 'RAISE';
 
@@ -65,6 +67,7 @@ export interface HandParticipant {
   playerId: string;
   status: ParticipantStatus;
   isAllIn?: boolean;
+  allInKind?: AllInKind | null;
   foldedOnStreet?: Exclude<Street, 'Showdown'>;
   foldedFacingRaise?: 0 | 1;
   eliminatedOnHandId?: number;
@@ -77,6 +80,7 @@ export interface HandEvent {
   seatIndex: number;
   playerId: string;
   action: PlayerAction;
+  allInKind?: AllInKind | null;
   relOrder: RelativeTurnOrder;
   facingRaise: 0 | 1;
 }
@@ -136,6 +140,7 @@ export interface PlayerInsightUI {
   name: string;
   status: ParticipantStatus;
   isAllIn: boolean;
+  allInKind?: AllInKind | null;
   canEliminate: boolean;
   canResume: boolean;
   phi: number;
@@ -181,6 +186,8 @@ export interface EngineOutput {
   nActive: number;
   nOpp: number;
   nAiOpp?: number;
+  nAiOppDeliberate?: number;
+  nAiOppForced?: number;
   aiMe?: 0 | 1;
   raisesOnStreet?: number;
   raiseMultipleLabel?: string | null;

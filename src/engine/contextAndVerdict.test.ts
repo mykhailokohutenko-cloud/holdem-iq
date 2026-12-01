@@ -22,8 +22,8 @@ describe('positions, street events, and verdict engine', () => {
 
     const posHeadsUp = computeSeatPositions(2, 0, 1, 'Flop');
     expect(posHeadsUp.btn).toBe(0);
-    expect(posHeadsUp.sb).toBe(1);
-    expect(posHeadsUp.bb).toBe(0);
+    expect(posHeadsUp.sb).toBe(0);
+    expect(posHeadsUp.bb).toBe(1);
   });
 
   it('never recommends CHECK when facingRaise === 1 and never recommends FOLD on free check', () => {

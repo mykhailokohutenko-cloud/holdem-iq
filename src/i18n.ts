@@ -91,6 +91,8 @@ const TRANSLATIONS = {
     styleLoosePassive: 'Loose-passive',
     styleLooseAgg: 'Loose-aggressive',
     actionFold: 'Fold (FOLD)',
+    actionCheck: 'Check (CHECK)',
+    actionCall: 'Call (CALL)',
     actionCheckCall: 'Check / Call',
     actionRaise: 'Raise (RAISE)',
     actionAllIn: 'ALL-IN',
@@ -248,6 +250,8 @@ const TRANSLATIONS = {
     styleLoosePassive: 'Лузово-пасивний',
     styleLooseAgg: 'Лузово-агресивний',
     actionFold: 'Пас (FOLD)',
+    actionCheck: 'Чек (CHECK)',
+    actionCall: 'Колл (CALL)',
     actionCheckCall: 'Чек / Колл',
     actionRaise: 'Рейз (RAISE)',
     actionAllIn: 'ALL-IN',
@@ -405,6 +409,8 @@ const TRANSLATIONS = {
     styleLoosePassive: 'Лузово-пассивный',
     styleLooseAgg: 'Лузово-агрессивный',
     actionFold: 'Пас (FOLD)',
+    actionCheck: 'Чек (CHECK)',
+    actionCall: 'Колл (CALL)',
     actionCheckCall: 'Чек / Колл',
     actionRaise: 'Рейз (RAISE)',
     actionAllIn: 'ALL-IN',
@@ -485,8 +491,8 @@ const TRANSLATIONS = {
     reasonCallVsRaise: 'Шансов руки и потенциала усиления хватает для продолжения против рейза.',
     reasonFoldVsRaise: 'Вероятность победы ниже порога продолжения против рейза.',
     reasonValueRaise: 'Высокая сила руки и шансы на победу — выгодно проявить агрессию.',
-    reasonFreeCheckSolid: 'Неплохие шансы без лишнего риска — можно бесплатно посмотреть карту.',
-    reasonCallPreflopEntry: 'Шансов достаточно для входа в раздачу на префлопе.',
+    reasonFreeCheckSolid: 'Неплохие шанси без зайвого ризику — можна безкоштовно подивитися карту.',
+    reasonCallPreflopEntry: 'Шансов достаточно для входа в раздачу на префлопі.',
     reasonFreeCheckLow: 'Слабые шансы, но следующий ход доступен бесплатно.',
     reasonFoldLowEquity: 'Недостаточные шансы с учётом позиции и числа активных игроков.',
   },
@@ -562,6 +568,8 @@ const TRANSLATIONS = {
     styleLoosePassive: 'Loose-passiv',
     styleLooseAgg: 'Loose-aggressiv',
     actionFold: 'Fold (FOLD)',
+    actionCheck: 'Check (CHECK)',
+    actionCall: 'Call (CALL)',
     actionCheckCall: 'Check / Call',
     actionRaise: 'Raise (RAISE)',
     actionAllIn: 'ALL-IN',
@@ -719,6 +727,8 @@ const TRANSLATIONS = {
     styleLoosePassive: 'Loose-pasivo',
     styleLooseAgg: 'Loose-agresivo',
     actionFold: 'Fold (FOLD)',
+    actionCheck: 'Check (CHECK)',
+    actionCall: 'Call (CALL)',
     actionCheckCall: 'Check / Call',
     actionRaise: 'Raise (RAISE)',
     actionAllIn: 'ALL-IN',
@@ -863,9 +873,12 @@ export function translatePlayerAction(
   action: PlayerAction
 ): string {
   if (action === 'FOLD') return translate(locale, 'actionFold');
+  if (action === 'CHECK') return translate(locale, 'actionCheck');
+  if (action === 'CALL') return translate(locale, 'actionCall');
   if (action === 'CHECK_CALL') return translate(locale, 'actionCheckCall');
   if (action === 'RAISE') return translate(locale, 'actionRaise');
-  return translate(locale, 'actionAllIn');
+  if (action === 'ALL_IN') return translate(locale, 'actionAllIn');
+  return translate(locale, 'actionCheck');
 }
 
 export function translateReasonCode(
@@ -937,8 +950,7 @@ export function translateSituationLine(
     if (nums && nums.length >= 2) {
       const active = nums[0];
       const total = nums[1];
-      const opp =
-        nums[2] ?? String(Math.max(0, Number(total) - 1));
+      const opp = nums[2] ?? String(Math.max(0, Number(total) - 1));
       if (locale === 'en') {
         return `${active} of ${total} seats in play (${opp} opponents)`;
       }

@@ -1,38 +1,48 @@
-import { getRemainingDeck, hasDuplicateCards } from './deck';
-import { evaluateHand } from './evaluator';
-import type { Card, HandRankClass } from './types';
+import type { Card, HandRankClass, RankChar } from './types';
 
-export interface ProbabilityInput {
-  /** Карты «Я» (слоты могут быть null при неполном вводе) */
+export interface BaseProbabilitiesInput {
   myCards: readonly [Card | null, Card | null];
-  /** Открытые карты борда: 0, 3, 4 или 5 карт */
-  boardCards: readonly Card[];
-  /** Только известные карты текущей раздачи (прошлые шоудауны сюда не передаются) */
+  boardCards?: readonly Card[];
   knownDeadCards?: readonly Card[];
-  /** Общее число мест за столом: 2..15 */
   nTable: number;
-  /** Активных игроков в раздаче: 2..nTable */
   nActive: number;
-  /** Число итераций Монте-Карло (по умолчанию 1200) */
   iterations?: number;
-  /** Детерминированный seed (опционально для воспроизводимости) */
   seed?: number;
 }
 
-export interface ProbabilityResult {
+export interface BaseProbabilitiesOutput {
   hasFullHand: boolean;
-  nTable: number;
   nActive: number;
-  nOpp: number;
-  remainingDeckCount: number;
   pWinRaw: number;
   pTie: number;
   pLoseRaw: number;
-  combinations: Record<HandRankClass, number>;
   pDrawPlus: number;
+  combinations: Record<HandRankClass, number>;
 }
 
-const ALL_HAND_CLASSES: readonly HandRankClass[] = [
+const ALL_RANKS: readonly RankChar[] = [
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  'T',
+  'J',
+  'Q',
+  'K',
+  'A',
+] as const;
+
+const ALL_SUITS = ['s', 'h', 'd', 'c'] as const;
+
+const FULL_DECK: readonly Card[] = ALL_SUITS.flatMap((suit) =>
+  ALL_RANKS.map((rank) => `${rank}${suit}` as Card)
+);
+
+const HAND_CLASSES: readonly HandRankClass[] = [
   'HIGH_CARD',
   'PAIR',
   'TWO_PAIR',
@@ -42,9 +52,20 @@ const ALL_HAND_CLASSES: readonly HandRankClass[] = [
   'FULL_HOUSE',
   'FOUR_OF_A_KIND',
   'STRAIGHT_FLUSH',
-] as const;
+];
 
-function createEmptyCombinations(): Record<HandRankClass, number> {
+function createMulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function createZeroCombinations(): Record<HandRankClass, number> {
   return {
     HIGH_CARD: 0,
     PAIR: 0,
@@ -58,190 +79,347 @@ function createEmptyCombinations(): Record<HandRankClass, number> {
   };
 }
 
-/**
- * Простой быстрый PRNG (Mulberry32) для детерминированных/быстрых симуляций на клиенте.
- */
-function createRng(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+function buildRemainingDeck(
+  myCards: readonly [Card | null, Card | null],
+  boardCards: readonly Card[],
+  knownDeadCards: readonly Card[]
+): Card[] {
+  const excluded = new Set<Card>();
+  if (myCards[0]) excluded.add(myCards[0]);
+  if (myCards[1]) excluded.add(myCards[1]);
+  for (const c of boardCards) excluded.add(c);
+  for (const c of knownDeadCards) excluded.add(c);
+  return FULL_DECK.filter((c) => !excluded.has(c));
 }
 
-/**
- * Выбирает k уникальных случайных элементов из массива without mutating source.
- */
-function sampleUnique<T>(
-  source: readonly T[],
+function drawRandomCards(
+  deck: Card[],
   count: number,
-  rng: () => number
-): T[] {
-  if (count <= 0) return [];
-  if (count > source.length) {
-    throw new Error(`Cannot sample ${count} cards from ${source.length} remaining cards`);
-  }
-
-  const pool = source.slice();
-  const picked: T[] = [];
+  rand: () => number
+): Card[] {
+  const n = deck.length;
+  const drawn: Card[] = [];
   for (let i = 0; i < count; i++) {
-    const idx = i + Math.floor(rng() * (pool.length - i));
-    const tmp = pool[i];
-    pool[i] = pool[idx];
-    pool[idx] = tmp;
-    picked.push(pool[i]);
+    const idx = i + Math.floor(rand() * (n - i));
+    const tmp = deck[i];
+    deck[i] = deck[idx];
+    deck[idx] = tmp;
+    drawn.push(deck[i]);
   }
-  return picked;
+  return drawn;
 }
 
-/**
- * Считает базовые вероятности исходов (победа / ничья / проигрыш),
- * классы комбинаций и потенциал доезда для N_active ∈ [2..15].
- */
-export function calculateBaseProbabilities(
-  input: ProbabilityInput
-): ProbabilityResult {
-  const nTable = Math.max(2, Math.min(15, Math.trunc(input.nTable)));
-  const clampedActive = Math.max(2, Math.min(nTable, Math.trunc(input.nActive)));
-  const nOpp = clampedActive - 1;
+function rankVal(card: Card): number {
+  return ALL_RANKS.indexOf(card[0] as RankChar);
+}
 
-  const board = input.boardCards;
-  if (![0, 3, 4, 5].includes(board.length)) {
-    throw new Error(`Invalid boardCards length: ${board.length}. Expected 0, 3, 4, or 5.`);
+function suitChar(card: Card): string {
+  return card[1];
+}
+
+function findStraightHigh(ranksDescSorted: readonly number[]): number {
+  const unique = Array.from(new Set(ranksDescSorted)).sort((a, b) => b - a);
+  if (unique.length >= 5) {
+    for (let i = 0; i <= unique.length - 5; i++) {
+      const high = unique[i];
+      if (
+        unique[i + 1] === high - 1 &&
+        unique[i + 2] === high - 2 &&
+        unique[i + 3] === high - 3 &&
+        unique[i + 4] === high - 4
+      ) {
+        return high;
+      }
+    }
+  }
+  // Wheel A-2-3-4-5 (A = 12, 5 = 3, 4 = 2, 3 = 1, 2 = 0)
+  const hasA = unique.includes(12);
+  const has5 = unique.includes(3);
+  const has4 = unique.includes(2);
+  const has3 = unique.includes(1);
+  const has2 = unique.includes(0);
+  if (hasA && has5 && has4 && has3 && has2) {
+    return 3;
+  }
+  return -1;
+}
+
+function evaluateFive(cards5: readonly Card[]): {
+  score: number;
+  category: HandRankClass;
+} {
+  const rankCounts = new Map<number, number>();
+  const suitCards = new Map<string, number[]>();
+
+  for (const c of cards5) {
+    const r = rankVal(c);
+    const s = suitChar(c);
+    rankCounts.set(r, (rankCounts.get(r) ?? 0) + 1);
+    const arr = suitCards.get(s) ?? [];
+    arr.push(r);
+    suitCards.set(s, arr);
   }
 
-  const dead = input.knownDeadCards ?? [];
-  if (
-    hasDuplicateCards({
-      handCards: input.myCards,
-      boardCards: board,
-      knownDeadCards: dead,
-    })
-  ) {
-    throw new Error('Duplicate cards detected in current hand state');
+  let flushRanks: number[] | null = null;
+  for (const arr of suitCards.values()) {
+    if (arr.length >= 5) {
+      flushRanks = arr.slice().sort((a, b) => b - a);
+      break;
+    }
   }
 
-  const remainingDeck = getRemainingDeck({
-    handCards: input.myCards,
-    boardCards: board,
-    knownDeadCards: dead,
+  const allRanksSorted = cards5
+    .map((c) => rankVal(c))
+    .sort((a, b) => b - a);
+
+  if (flushRanks) {
+    const sfHigh = findStraightHigh(flushRanks);
+    if (sfHigh >= 0) {
+      return {
+        score: 8_000_000 + sfHigh,
+        category: 'STRAIGHT_FLUSH',
+      };
+    }
+  }
+
+  const groups = Array.from(rankCounts.entries()).sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    return b[0] - a[0];
   });
 
-  const c0 = input.myCards[0];
-  const c1 = input.myCards[1];
-  const hasFullHand = c0 != null && c1 != null;
-
-  if (!hasFullHand) {
+  if (groups[0][1] === 4) {
+    const quadRank = groups[0][0];
+    const kicker = groups[1]?.[0] ?? 0;
     return {
-      hasFullHand: false,
-      nTable,
-      nActive: clampedActive,
-      nOpp,
-      remainingDeckCount: remainingDeck.length,
-      pWinRaw: 0,
-      pTie: 0,
-      pLoseRaw: 0,
-      combinations: createEmptyCombinations(),
-      pDrawPlus: 0,
+      score: 7_000_000 + quadRank * 100 + kicker,
+      category: 'FOUR_OF_A_KIND',
     };
   }
 
-  const myPair: [Card, Card] = [c0, c1];
-  const boardNeeded = Math.max(0, 5 - board.length);
-  const oppCardsNeeded = nOpp * 2;
-  const totalCardsNeededFromDeck = boardNeeded + oppCardsNeeded;
-
-  if (totalCardsNeededFromDeck > remainingDeck.length) {
-    throw new Error(
-      `Not enough cards in remaining deck (${remainingDeck.length}) for ${boardNeeded} board + ${oppCardsNeeded} opponent cards`
-    );
+  if (groups[0][1] === 3 && groups[1]?.[1] >= 2) {
+    const tripRank = groups[0][0];
+    const pairRank = groups[1][0];
+    return {
+      score: 6_000_000 + tripRank * 100 + pairRank,
+      category: 'FULL_HOUSE',
+    };
   }
 
-  const iterations = Math.max(200, Math.min(10000, Math.trunc(input.iterations ?? 1200)));
-  const rng = createRng(
-    input.seed ??
-      (nTable * 100003 + clampedActive * 7919 + remainingDeck.length * 131 + board.length * 17)
+  if (flushRanks) {
+    const fScore =
+      5_000_000 +
+      (flushRanks[0] ?? 0) * 50625 +
+      (flushRanks[1] ?? 0) * 3375 +
+      (flushRanks[2] ?? 0) * 225 +
+      (flushRanks[3] ?? 0) * 15 +
+      (flushRanks[4] ?? 0);
+    return {
+      score: fScore,
+      category: 'FLUSH',
+    };
+  }
+
+  const stHigh = findStraightHigh(allRanksSorted);
+  if (stHigh >= 0) {
+    return {
+      score: 4_000_000 + stHigh,
+      category: 'STRAIGHT',
+    };
+  }
+
+  if (groups[0][1] === 3) {
+    const tripRank = groups[0][0];
+    const k1 = groups[1]?.[0] ?? 0;
+    const k2 = groups[2]?.[0] ?? 0;
+    return {
+      score: 3_000_000 + tripRank * 400 + k1 * 20 + k2,
+      category: 'THREE_OF_A_KIND',
+    };
+  }
+
+  if (groups[0][1] === 2 && groups[1]?.[1] === 2) {
+    const highPair = Math.max(groups[0][0], groups[1][0]);
+    const lowPair = Math.min(groups[0][0], groups[1][0]);
+    const kicker = groups[2]?.[0] ?? 0;
+    return {
+      score: 2_000_000 + highPair * 400 + lowPair * 20 + kicker,
+      category: 'TWO_PAIR',
+    };
+  }
+
+  if (groups[0][1] === 2) {
+    const pairRank = groups[0][0];
+    const kickers = groups
+      .slice(1)
+      .map((g) => g[0])
+      .sort((a, b) => b - a);
+    return {
+      score:
+        1_000_000 +
+        pairRank * 8000 +
+        (kickers[0] ?? 0) * 400 +
+        (kickers[1] ?? 0) * 20 +
+        (kickers[2] ?? 0),
+      category: 'PAIR',
+    };
+  }
+
+  return {
+    score:
+      allRanksSorted[0] * 50625 +
+      allRanksSorted[1] * 3375 +
+      allRanksSorted[2] * 225 +
+      allRanksSorted[3] * 15 +
+      allRanksSorted[4],
+    category: 'HIGH_CARD',
+  };
+}
+
+function evaluateBestUpToSeven(cards: readonly Card[]): {
+  score: number;
+  category: HandRankClass;
+} {
+  if (cards.length <= 5) {
+    return evaluateFive(cards);
+  }
+  let best = { score: -1, category: 'HIGH_CARD' as HandRankClass };
+  const n = cards.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const sub: Card[] = [];
+      for (let k = 0; k < n; k++) {
+        if (k !== i && k !== j) sub.push(cards[k]);
+      }
+      const cand = evaluateFive(sub);
+      if (cand.score > best.score) {
+        best = cand;
+      }
+    }
+  }
+  return best;
+}
+
+function scoreWithBoard(
+  holeCards: readonly [Card, Card],
+  board: readonly Card[]
+): { score: number; category: HandRankClass } {
+  if (board.length >= 3) {
+    return evaluateBestUpToSeven([holeCards[0], holeCards[1], ...board]);
+  }
+  const r0 = rankVal(holeCards[0]);
+  const r1 = rankVal(holeCards[1]);
+  const suited = holeCards[0][1] === holeCards[1][1] ? 1 : 0;
+  const high = Math.max(r0, r1);
+  const low = Math.min(r0, r1);
+  const pairBonus = r0 === r1 ? 1_000_000 : 0;
+  return {
+    score: pairBonus + high * 400 + low * 20 + suited * 2,
+    category: r0 === r1 ? 'PAIR' : 'HIGH_CARD',
+  };
+}
+
+export function calculateBaseProbabilities(
+  input: BaseProbabilitiesInput
+): BaseProbabilitiesOutput {
+  const boardCards = (input.boardCards ?? []).slice(0, 5);
+  const knownDeadCards = input.knownDeadCards ?? [];
+  const nTable = Math.max(2, Math.min(15, Math.trunc(input.nTable)));
+  const nActive = Math.max(2, Math.min(nTable, Math.trunc(input.nActive)));
+  const nOpp = Math.max(1, nActive - 1);
+
+  const c0 = input.myCards[0];
+  const c1 = input.myCards[1];
+  if (!c0 || !c1 || c0 === c1) {
+    return {
+      hasFullHand: false,
+      nActive,
+      pWinRaw: 0,
+      pTie: 0,
+      pLoseRaw: 1,
+      pDrawPlus: 0,
+      combinations: createZeroCombinations(),
+    };
+  }
+
+  const remaining = buildRemainingDeck([c0, c1], boardCards, knownDeadCards);
+  const neededBoard = Math.max(0, 5 - boardCards.length);
+  const neededOppCards = nOpp * 2;
+  const totalNeeded = neededBoard + neededOppCards;
+
+  if (remaining.length < totalNeeded) {
+    return {
+      hasFullHand: true,
+      nActive,
+      pWinRaw: 0,
+      pTie: 0,
+      pLoseRaw: 1,
+      pDrawPlus: 0,
+      combinations: createZeroCombinations(),
+    };
+  }
+
+  const iterations = Math.max(
+    100,
+    Math.min(5000, Math.trunc(input.iterations ?? 900))
   );
+  const rand = createMulberry32(input.seed ?? 42);
 
-  let winWeight = 0;
-  let tieWeight = 0;
-  let loseWeight = 0;
+  const currentEval =
+    boardCards.length >= 3 ? scoreWithBoard([c0, c1], boardCards) : null;
+
+  let soloWinCount = 0;
+  let tieCount = 0;
+  let loseCount = 0;
   let drawPlusCount = 0;
-  const classCounts = createEmptyCombinations();
+  const comboCounts = createZeroCombinations();
+  const workDeck = remaining.slice();
 
-  const currentHandEval =
-    board.length >= 3 ? evaluateHand([...myPair, ...board]) : null;
+  for (let iter = 0; iter < iterations; iter++) {
+    const drawn = drawRandomCards(workDeck, totalNeeded, rand);
+    const runoutBoard =
+      neededBoard > 0
+        ? [...boardCards, ...drawn.slice(0, neededBoard)]
+        : boardCards;
+    const oppCardsSlice = drawn.slice(neededBoard);
 
-  for (let sim = 0; sim < iterations; sim++) {
-    const drawn = sampleUnique(remainingDeck, totalCardsNeededFromDeck, rng);
-    const runoutBoard = boardNeeded > 0 ? drawn.slice(0, boardNeeded) : [];
-    const finalBoard = [...board, ...runoutBoard];
+    const myFinal = scoreWithBoard([c0, c1], runoutBoard);
+    comboCounts[myFinal.category] += 1;
 
-    const myFinalEval = evaluateHand([...myPair, ...finalBoard]);
-    classCounts[myFinalEval.rankClass] += 1;
-
-    if (
-      boardNeeded > 0 &&
-      currentHandEval != null &&
-      myFinalEval.score > currentHandEval.score
-    ) {
+    if (currentEval && myFinal.score > currentEval.score) {
       drawPlusCount += 1;
     }
 
     let bestOppScore = -1;
     for (let o = 0; o < nOpp; o++) {
-      const startIdx = boardNeeded + o * 2;
-      const oppHand: [Card, Card] = [drawn[startIdx], drawn[startIdx + 1]];
-      const oppEval = evaluateHand([...oppHand, ...finalBoard]);
-      if (oppEval.score > bestOppScore) {
-        bestOppScore = oppEval.score;
+      const o0 = oppCardsSlice[o * 2];
+      const o1 = oppCardsSlice[o * 2 + 1];
+      const oppScore = scoreWithBoard([o0, o1], runoutBoard).score;
+      if (oppScore > bestOppScore) {
+        bestOppScore = oppScore;
       }
     }
 
-    if (myFinalEval.score > bestOppScore) {
-      winWeight += 1;
-    } else if (myFinalEval.score === bestOppScore) {
-      // При дележе между «Я» и k оппонентами доля выигрыша «Я» равна 1 / (k + 1)
-      let tiedOpps = 0;
-      for (let o = 0; o < nOpp; o++) {
-        const startIdx = boardNeeded + o * 2;
-        const oppHand: [Card, Card] = [drawn[startIdx], drawn[startIdx + 1]];
-        const oppEval = evaluateHand([...oppHand, ...finalBoard]);
-        if (oppEval.score === bestOppScore) {
-          tiedOpps += 1;
-        }
-      }
-      const share = 1 / (tiedOpps + 1);
-      winWeight += share;
-      tieWeight += Math.max(0, 1 - share);
+    if (myFinal.score > bestOppScore) {
+      soloWinCount += 1;
+    } else if (myFinal.score === bestOppScore) {
+      tieCount += 1;
     } else {
-      loseWeight += 1;
+      loseCount += 1;
     }
   }
 
-  const pWinRaw = winWeight / iterations;
-  const pTie = tieWeight / iterations;
-  const pLoseRaw = Math.max(0, 1 - pWinRaw - pTie);
-
-  const combinations = createEmptyCombinations();
-  for (const rankClass of ALL_HAND_CLASSES) {
-    combinations[rankClass] = classCounts[rankClass] / iterations;
+  const combinations = createZeroCombinations();
+  for (const cls of HAND_CLASSES) {
+    combinations[cls] = Number((comboCounts[cls] / iterations).toFixed(4));
   }
-
-  const pDrawPlus = boardNeeded > 0 ? drawPlusCount / iterations : 0;
 
   return {
     hasFullHand: true,
-    nTable,
-    nActive: clampedActive,
-    nOpp,
-    remainingDeckCount: remainingDeck.length,
-    pWinRaw,
-    pTie,
-    pLoseRaw,
+    nActive,
+    pWinRaw: Number((soloWinCount / iterations).toFixed(4)),
+    pTie: Number((tieCount / iterations).toFixed(4)),
+    pLoseRaw: Number((loseCount / iterations).toFixed(4)),
+    pDrawPlus: Number((drawPlusCount / iterations).toFixed(4)),
     combinations,
-    pDrawPlus,
   };
 }

@@ -7,6 +7,7 @@ import {
 import { getRemainingDeck, isValidCard, SUITS } from '../engine/deck';
 import { calculateBaseProbabilities } from '../engine/probabilities';
 import type {
+  AllInKind,
   Card,
   EngineOutput,
   HandEvent,
@@ -30,6 +31,13 @@ import {
   recomputePlayerProfile,
   type HandCompletionInput,
 } from './memory';
+import {
+  buildBridgePayloadForAction,
+  buildBridgePayloadForCompleteHand,
+  buildBridgePayloadForMidHand,
+  createHttpPythonBridge,
+  type PythonBridgeClient,
+} from './pythonBridge';
 
 export const SESSION_STORAGE_KEY = 'holdemiq_session_v1';
 
@@ -39,6 +47,7 @@ export interface PokerStoreSnapshot {
   engine: EngineOutput;
   awaitingFirstPostResetPick?: boolean;
   firstActionSeatAfterReset?: number;
+  pythonBridgeConnected?: boolean;
 }
 
 export interface MidHandEntryInput {
@@ -47,12 +56,14 @@ export interface MidHandEntryInput {
   mySeat?: number | null;
   btnSeat?: number;
   foldedSeatIndices?: readonly number[];
+  eliminatedSeatIndices?: readonly number[];
   knownDeadCards?: readonly Card[];
 }
 
 export interface RecordPlayerActionInput {
   seatIndex: number;
   action: PlayerAction;
+  allInKind?: AllInKind | null;
   street?: Exclude<Street, 'Showdown'>;
   relOrder?: RelativeTurnOrder;
 }
@@ -176,6 +187,7 @@ function createInitialParticipants(
       playerId: seat.playerId,
       status: isEliminated ? 'eliminated' : isFolded ? 'folded' : 'active',
       isAllIn: false,
+      allInKind: null,
       foldedOnStreet: isFolded ? 'Pre' : undefined,
     };
   }
@@ -241,15 +253,15 @@ export function createInitialHand(
       : null;
   const validDead = (options.knownDeadCards ?? []).filter(isValidCard);
 
-  const foldedSet = new Set<number>(
-    (options.foldedSeatIndices ?? []).map((idx) =>
-      normalizeSeatIndex(idx, nTable)
-    )
-  );
   const eliminatedSet = new Set<number>(
     (options.eliminatedSeatIndices ?? []).map((idx) =>
       normalizeSeatIndex(idx, nTable)
     )
+  );
+  const foldedSet = new Set<number>(
+    (options.foldedSeatIndices ?? [])
+      .map((idx) => normalizeSeatIndex(idx, nTable))
+      .filter((idx) => !eliminatedSet.has(idx))
   );
   const participants = createInitialParticipants(
     session.seats,
@@ -450,10 +462,7 @@ function pickRepresentativePair(
     const sameOrder =
       (r0 === r1 && r0b === r2) || (r0 === r2 && r0b === r1);
     const sameSuit = c0[1] === c1[1];
-    if (
-      sameOrder &&
-      (isPair ? !sameSuit : isSuited ? sameSuit : !sameSuit)
-    ) {
+    if (sameOrder && (isPair ? !sameSuit : isSuited ? sameSuit : !sameSuit)) {
       return [c0, c1];
     }
   }
@@ -493,12 +502,10 @@ function pickRepresentativePair(
 
 function buildReactiveMatrix13x13(params: {
   myCards: readonly [Card | null, Card | null];
-  boardCards: readonly Card[];
   remainingDeck: readonly Card[];
   nTable: number;
   nActive: number;
   street: Street;
-  handId: number;
   thetaCall: number;
   thetaRaise: number;
   posScore: number;
@@ -624,14 +631,12 @@ function buildReactiveMatrix13x13(params: {
 
       const eEff = clamp(rawScore + boardInfluence - pressurePen, 0, 1);
 
-      let zone: MatrixZone;
-      if (eEff >= thetaRaise) {
-        zone = 'RAISE_ZONE';
-      } else if (eEff >= thetaCall) {
-        zone = 'CALL_CHECK_ZONE';
-      } else {
-        zone = 'FOLD_ZONE';
-      }
+      const zone: MatrixZone =
+        eEff >= thetaRaise
+          ? 'RAISE_ZONE'
+          : eEff >= thetaCall
+            ? 'CALL_CHECK_ZONE'
+            : 'FOLD_ZONE';
 
       const span = Math.max(0.05, thetaRaise - thetaCall);
       const intensity = clamp(
@@ -674,7 +679,10 @@ export function computeEngineOutput(
     (p) => normalizeParticipantStatus(p.status) === 'active'
   );
 
-  const maxAllowedActive = Math.max(2, Math.min(nTable, nonEliminatedSeats.length));
+  const maxAllowedActive = Math.max(
+    2,
+    Math.min(nTable, nonEliminatedSeats.length)
+  );
   const nActive = clamp(
     activeParticipants.length > 0 ? activeParticipants.length : maxAllowedActive,
     2,
@@ -753,6 +761,7 @@ export function computeEngineOutput(
       name: seat.name,
       status,
       isAllIn: Boolean(participant?.isAllIn && status === 'active'),
+      allInKind: participant?.allInKind ?? null,
       canEliminate: status !== 'eliminated' && canEliminateGlobal,
       canResume: status === 'eliminated',
       phi: mem.phi,
@@ -765,12 +774,10 @@ export function computeEngineOutput(
 
   const matrix13x13 = buildReactiveMatrix13x13({
     myCards: hand.myCards,
-    boardCards: safeBoard,
     remainingDeck,
     nTable,
     nActive: ctx.nActive,
     street: hand.street,
-    handId: hand.handId,
     thetaCall: ctx.verdict.thetaCall,
     thetaRaise: ctx.verdict.thetaRaise,
     posScore: ctx.positions.posScore,
@@ -785,6 +792,8 @@ export function computeEngineOutput(
     nActive: ctx.nActive,
     nOpp: ctx.nOpp,
     nAiOpp: ctx.nAiOpp,
+    nAiOppDeliberate: ctx.nAiOppDeliberate,
+    nAiOppForced: ctx.nAiOppForced,
     aiMe: ctx.aiMe,
     raisesOnStreet: ctx.raisesOnStreet,
     raiseMultipleLabel: ctx.raiseMultipleLabel,
@@ -812,6 +821,9 @@ export class PokerStore {
   private hand: HandState;
   private engine: EngineOutput;
   private storage: Storage | null;
+  private bridge: PythonBridgeClient | null;
+  private pythonBridgeConnected: boolean = false;
+  private bridgeSyncSeq: number = 0;
   private awaitingFirstPostResetPick: boolean = false;
   private listeners = new Set<(snapshot: PokerStoreSnapshot) => void>();
 
@@ -821,6 +833,8 @@ export class PokerStore {
       initialHand?: HandState;
       storage?: Storage | null;
       loadSavedSession?: boolean;
+      bridge?: PythonBridgeClient | null;
+      enablePythonBridge?: boolean;
     } = {}
   ) {
     this.storage =
@@ -829,6 +843,18 @@ export class PokerStore {
         : typeof globalThis !== 'undefined' && 'localStorage' in globalThis
           ? globalThis.localStorage
           : null;
+
+    const isVitestEnv =
+      typeof import.meta !== 'undefined' &&
+      Boolean((import.meta as { env?: { VITEST?: unknown } }).env?.VITEST);
+
+    if (options.bridge !== undefined) {
+      this.bridge = options.bridge;
+    } else if (options.enablePythonBridge === false || isVitestEnv) {
+      this.bridge = null;
+    } else {
+      this.bridge = createHttpPythonBridge();
+    }
 
     const loaded =
       options.initialSession ??
@@ -849,6 +875,59 @@ export class PokerStore {
         mySeat: this.session.seats.find((s) => s.isMe)?.seatIndex ?? 0,
       });
     this.engine = computeEngineOutput(this.session, this.hand);
+
+    if (this.bridge) {
+      void this.probeAndBootstrapBridge();
+    }
+  }
+
+  private async probeAndBootstrapBridge(): Promise<void> {
+    if (!this.bridge) return;
+    const alive = await this.bridge.isAvailable();
+    this.pythonBridgeConnected = alive;
+    if (!alive) return;
+
+    const remoteSnap = await this.bridge.sendCommand('snapshot');
+    if (remoteSnap) {
+      this.applyRemoteSnapshot(remoteSnap, false);
+    }
+  }
+
+  private applyRemoteSnapshot(
+    remote: PokerStoreSnapshot,
+    persistSession: boolean
+  ): void {
+    this.session = remote.session;
+    this.hand = remote.hand;
+    this.engine = remote.engine;
+    this.pythonBridgeConnected = true;
+    if (typeof remote.awaitingFirstPostResetPick === 'boolean') {
+      this.awaitingFirstPostResetPick = remote.awaitingFirstPostResetPick;
+    }
+    if (persistSession) {
+      saveSessionToStorage(this.session, this.storage);
+    }
+    const snapshot = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snapshot);
+    }
+  }
+
+  private syncWithBridge(
+    cmd: Parameters<PythonBridgeClient['sendCommand']>[0],
+    payload: Record<string, unknown>,
+    persistSession: boolean
+  ): void {
+    if (!this.bridge) return;
+    const seq = ++this.bridgeSyncSeq;
+    void this.bridge.sendCommand(cmd, payload).then((remoteSnap) => {
+      if (seq !== this.bridgeSyncSeq) return;
+      if (!remoteSnap) {
+        this.pythonBridgeConnected = false;
+        return;
+      }
+      this.applyRemoteSnapshot(remoteSnap, persistSession);
+    });
   }
 
   public getSnapshot(): PokerStoreSnapshot {
@@ -864,6 +943,7 @@ export class PokerStore {
         this.hand.street,
         this.hand.participants
       ),
+      pythonBridgeConnected: this.pythonBridgeConnected,
     };
   }
 
@@ -939,6 +1019,7 @@ export class PokerStore {
             playerId: seat.playerId,
             status: 'active',
             isAllIn: false,
+            allInKind: null,
           };
     }
 
@@ -955,7 +1036,9 @@ export class PokerStore {
       participants: nextParticipants,
     };
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge('set_table_size', { nTable: safeTable }, true);
+    return snap;
   }
 
   public setMySeat(mySeat: number | null): PokerStoreSnapshot {
@@ -996,6 +1079,7 @@ export class PokerStore {
         playerId: seat.playerId,
         status: normalizeParticipantStatus(prevP?.status),
         isAllIn: Boolean(prevP?.isAllIn),
+        allInKind: prevP?.allInKind ?? null,
         foldedOnStreet: prevP?.foldedOnStreet,
         foldedFacingRaise: prevP?.foldedFacingRaise,
         eliminatedOnHandId: prevP?.eliminatedOnHandId,
@@ -1009,7 +1093,9 @@ export class PokerStore {
       participants: nextParticipants,
     };
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge('set_my_seat', { mySeat: safeMySeat }, true);
+    return snap;
   }
 
   public setBtnSeat(btnSeat: number): PokerStoreSnapshot {
@@ -1026,7 +1112,9 @@ export class PokerStore {
       ...this.hand,
       btnSeat: targetBtn,
     };
-    return this.commit(false);
+    const snap = this.commit(false);
+    this.syncWithBridge('set_btn_seat', { btnSeat: targetBtn }, false);
+    return snap;
   }
 
   public eliminatePlayer(seatIndex: number): PokerStoreSnapshot {
@@ -1043,7 +1131,10 @@ export class PokerStore {
     }
 
     const currentP = this.hand.participants[target];
-    if (!currentP || normalizeParticipantStatus(currentP.status) === 'eliminated') {
+    if (
+      !currentP ||
+      normalizeParticipantStatus(currentP.status) === 'eliminated'
+    ) {
       return this.getSnapshot();
     }
 
@@ -1056,6 +1147,7 @@ export class PokerStore {
         ...currentP,
         status: 'eliminated',
         isAllIn: false,
+        allInKind: null,
         eliminatedOnHandId: this.hand.handId,
         eliminatedOnStreet: activeStreet,
       },
@@ -1072,7 +1164,9 @@ export class PokerStore {
       participants: nextParticipants,
     };
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge('eliminate_player', { seatIndex: target }, true);
+    return snap;
   }
 
   public resumePlayer(
@@ -1089,6 +1183,7 @@ export class PokerStore {
       playerId: seatCfg.playerId,
       status: 'eliminated' as const,
       isAllIn: false,
+      allInKind: null,
     };
 
     if (options.resetMemory && !seatCfg.isMe) {
@@ -1114,13 +1209,20 @@ export class PokerStore {
           playerId: seatCfg.playerId,
           status: 'active',
           isAllIn: false,
+          allInKind: null,
           eliminatedOnHandId: undefined,
           eliminatedOnStreet: undefined,
         },
       },
     };
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge(
+      'resume_player',
+      { seatIndex: target, resetMemory: Boolean(options.resetMemory) },
+      true
+    );
+    return snap;
   }
 
   public setMyCard(slotIndex: 0 | 1, card: Card | null): PokerStoreSnapshot {
@@ -1145,7 +1247,9 @@ export class PokerStore {
       ...this.hand,
       myCards: nextCards,
     };
-    return this.commit(false);
+    const snap = this.commit(false);
+    this.syncWithBridge('set_my_card', { slotIndex, card }, false);
+    return snap;
   }
 
   public setBoardCards(boardCards: readonly Card[]): PokerStoreSnapshot {
@@ -1170,7 +1274,9 @@ export class PokerStore {
       street: nextStreet,
     };
 
-    return this.commit(false);
+    const snap = this.commit(false);
+    this.syncWithBridge('set_board_cards', { boardCards: cleaned }, false);
+    return snap;
   }
 
   public enterMidHand(input: MidHandEntryInput): PokerStoreSnapshot {
@@ -1204,21 +1310,25 @@ export class PokerStore {
       (card) => card !== safeMyCards[0] && card !== safeMyCards[1]
     );
 
-    const eliminatedSet = new Set<number>(
-      this.session.seats
+    const eliminatedIndices = [
+      ...(input.eliminatedSeatIndices ?? []).map((idx) =>
+        normalizeSeatIndex(idx, nTable)
+      ),
+      ...this.session.seats
         .filter(
           (s) =>
             normalizeParticipantStatus(
               this.hand.participants[s.seatIndex]?.status
             ) === 'eliminated'
         )
-        .map((s) => s.seatIndex)
-    );
+        .map((s) => s.seatIndex),
+    ];
+    const eliminatedSet = new Set<number>(eliminatedIndices);
 
     const foldedSet = new Set<number>(
-      (input.foldedSeatIndices ?? []).map((idx) =>
-        normalizeSeatIndex(idx, nTable)
-      )
+      (input.foldedSeatIndices ?? [])
+        .map((idx) => normalizeSeatIndex(idx, nTable))
+        .filter((idx) => !eliminatedSet.has(idx))
     );
 
     const participants = createInitialParticipants(
@@ -1260,7 +1370,23 @@ export class PokerStore {
       events: [],
     };
 
-    return this.commit(false);
+    const snap = this.commit(false);
+    this.syncWithBridge(
+      'enter_mid_hand',
+      buildBridgePayloadForMidHand(
+        {
+          ...input,
+          boardCards: safeBoard,
+          myCards: safeMyCards,
+          mySeat: nextMySeat,
+          btnSeat: this.hand.btnSeat,
+          knownDeadCards: nextDead,
+        },
+        Array.from(eliminatedSet)
+      ),
+      false
+    );
+    return snap;
   }
 
   public recordPlayerAction(input: RecordPlayerActionInput): PokerStoreSnapshot {
@@ -1275,6 +1401,7 @@ export class PokerStore {
       playerId: seatCfg.playerId,
       status: 'active' as const,
       isAllIn: false,
+      allInKind: null,
     };
 
     const currentStatus = normalizeParticipantStatus(currentParticipant.status);
@@ -1282,7 +1409,6 @@ export class PokerStore {
       return this.getSnapshot();
     }
 
-    // Игрок в ALL-IN остаётся активным в раздаче, но не может совершать дальнейшие ставки/повышения/сбросы
     if (currentStatus === 'active' && currentParticipant.isAllIn) {
       return this.getSnapshot();
     }
@@ -1294,10 +1420,13 @@ export class PokerStore {
     const hasPriorRaiseOnStreet = this.hand.events.some(
       (ev) =>
         ev.street === eventStreet &&
-        (ev.action === 'RAISE' || ev.action === 'ALL_IN')
+        (ev.action === 'RAISE' ||
+          (ev.action === 'ALL_IN' && ev.allInKind !== 'forced'))
     );
     const facingRaise: 0 | 1 =
-      input.action === 'RAISE' || input.action === 'ALL_IN' || hasPriorRaiseOnStreet
+      input.action === 'RAISE' ||
+      input.action === 'ALL_IN' ||
+      hasPriorRaiseOnStreet
         ? 1
         : 0;
 
@@ -1318,12 +1447,25 @@ export class PokerStore {
           ? 'BEFORE_ME'
           : 'AFTER_ME');
 
+    const resolvedAction: PlayerAction =
+      input.action === 'CHECK_CALL'
+        ? facingRaise === 1
+          ? 'CALL'
+          : 'CHECK'
+        : input.action;
+
+    const resolvedAllInKind: AllInKind | null =
+      resolvedAction === 'ALL_IN'
+        ? (input.allInKind ?? 'deliberate')
+        : null;
+
     const newEvent: HandEvent = {
       id: `ev-${this.hand.handId}-${this.hand.events.length + 1}`,
       street: eventStreet,
       seatIndex,
       playerId: seatCfg.playerId,
-      action: input.action,
+      action: resolvedAction,
+      allInKind: resolvedAllInKind,
       relOrder,
       facingRaise,
     };
@@ -1332,29 +1474,30 @@ export class PokerStore {
       ...this.hand.participants,
     };
 
-    if (input.action === 'FOLD') {
-      const activeCount = Object.values(nextParticipants).filter(
-        (p) => normalizeParticipantStatus(p.status) === 'active'
-      ).length;
-      if (currentStatus === 'active' && activeCount > 2) {
+    if (resolvedAction === 'FOLD') {
+      if (currentStatus === 'active') {
         nextParticipants[seatIndex] = {
           ...currentParticipant,
           status: 'folded',
           isAllIn: false,
+          allInKind: null,
           foldedOnStreet: eventStreet,
           foldedFacingRaise: facingRaise,
         };
       }
-    } else if (input.action === 'ALL_IN') {
+    } else if (resolvedAction === 'ALL_IN') {
       nextParticipants[seatIndex] = {
         ...currentParticipant,
         status: 'active',
         isAllIn: true,
+        allInKind: resolvedAllInKind,
       };
     } else {
       nextParticipants[seatIndex] = {
         ...currentParticipant,
         status: 'active',
+        isAllIn: false,
+        allInKind: null,
       };
     }
 
@@ -1364,7 +1507,20 @@ export class PokerStore {
       events: [...this.hand.events, newEvent],
     };
 
-    return this.commit(false);
+    const snap = this.commit(false);
+    this.syncWithBridge(
+      'record_action',
+      buildBridgePayloadForAction({
+        ...input,
+        seatIndex,
+        action: resolvedAction,
+        allInKind: resolvedAllInKind,
+        street: eventStreet,
+        relOrder,
+      }),
+      false
+    );
+    return snap;
   }
 
   public completeHand(input: CompleteHandInput = {}): PokerStoreSnapshot {
@@ -1403,7 +1559,13 @@ export class PokerStore {
     };
 
     if (input.autoStartNextHand) {
-      return this.startNewHand();
+      const snap = this.startNewHand();
+      this.syncWithBridge(
+        'complete_hand',
+        buildBridgePayloadForCompleteHand(input),
+        true
+      );
+      return snap;
     }
 
     this.hand = {
@@ -1411,7 +1573,13 @@ export class PokerStore {
       street: input.isShowdown ? 'Showdown' : this.hand.street,
     };
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge(
+      'complete_hand',
+      buildBridgePayloadForCompleteHand(input),
+      true
+    );
+    return snap;
   }
 
   public startNewHand(): PokerStoreSnapshot {
@@ -1445,12 +1613,15 @@ export class PokerStore {
       eliminatedSeatIndices,
     });
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge('start_new_hand', {}, true);
+    return snap;
   }
 
   public resetFullGame(): PokerStoreSnapshot {
     const nTable = this.session.nTable;
     const mySeat = this.hand.mySeat ?? 0;
+    const preservedBtn = normalizeSeatIndex(this.hand.btnSeat, nTable);
 
     if (this.storage && typeof this.storage.removeItem === 'function') {
       try {
@@ -1463,7 +1634,7 @@ export class PokerStore {
     this.session = createInitialSession(nTable, mySeat);
     this.hand = createInitialHand(this.session, {
       handId: 1,
-      btnSeat: 0,
+      btnSeat: preservedBtn,
       mySeat,
       myCards: [null, null],
       boardCards: [],
@@ -1474,7 +1645,9 @@ export class PokerStore {
     });
     this.awaitingFirstPostResetPick = true;
 
-    return this.commit(true);
+    const snap = this.commit(true);
+    this.syncWithBridge('full_reset', {}, true);
+    return snap;
   }
 
   public resetPlayerMemory(playerId: string): PokerStoreSnapshot {

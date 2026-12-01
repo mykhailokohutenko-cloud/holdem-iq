@@ -96,9 +96,6 @@ export function TopVerdictAndCards({
   const t = (key: TranslationKey) => translate(locale, key);
 
   const [picker, setPicker] = useState<ActiveCardPicker>(null);
-  const [renderedPicker, setRenderedPicker] = useState<ActiveCardPicker>(null);
-  const [pickerVisible, setPickerVisible] = useState(false);
-
   const [pendingRank, setPendingRank] = useState<RankChar>('A');
   const [pendingSuit, setPendingSuit] = useState<Suit>('s');
   const [desiredBoardSlots, setDesiredBoardSlots] = useState<0 | 3 | 4 | 5>(0);
@@ -112,22 +109,12 @@ export function TopVerdictAndCards({
   const cardPickerSectionRef = useRef<HTMLDivElement | null>(null);
   const tableSizeMenuRef = useRef<HTMLDivElement | null>(null);
   const prevHandIdRef = useRef<number>(hand.handId);
+  const myCardChainActiveRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    if (picker) {
-      setRenderedPicker(picker);
-      const raf = window.requestAnimationFrame(() => {
-        setPickerVisible(true);
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }
-
-    setPickerVisible(false);
-    const timer = window.setTimeout(() => {
-      setRenderedPicker(null);
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [picker]);
+  function closePicker() {
+    myCardChainActiveRef.current = false;
+    setPicker(null);
+  }
 
   useEffect(() => {
     if (!tableSizeMenuOpen) return;
@@ -146,6 +133,7 @@ export function TopVerdictAndCards({
   useEffect(() => {
     if (prevHandIdRef.current !== hand.handId) {
       prevHandIdRef.current = hand.handId;
+      myCardChainActiveRef.current = false;
       setBoardSlotsState(makeEmptyBoardSlots());
       setDesiredBoardSlots(0);
       setIsMidHandSetupActive(false);
@@ -153,7 +141,7 @@ export function TopVerdictAndCards({
       return;
     }
 
-    if (picker !== null) {
+    if (picker !== null || myCardChainActiveRef.current) {
       return;
     }
 
@@ -203,13 +191,14 @@ export function TopVerdictAndCards({
 
   function openMyCardSlot(slot: 0 | 1) {
     if (picker?.target === 'my' && picker.slot === slot) {
-      setPicker(null);
+      closePicker();
       return;
     }
+    myCardChainActiveRef.current = slot === 0;
     const next: ActiveCardPicker = {
       target: 'my',
       slot,
-      autoChain: slot === 0 && !hand.myCards[1],
+      autoChain: slot === 0,
     };
     setPicker(next);
     syncPickerDraftToSlot(next);
@@ -221,6 +210,7 @@ export function TopVerdictAndCards({
     slotsOverride?: Array<Card | null>,
     midHandFlag?: boolean
   ) {
+    myCardChainActiveRef.current = false;
     const slotsToUse = slotsOverride ?? boardSlotsState;
     const resolvedTarget: 3 | 4 | 5 =
       targetCount ??
@@ -241,7 +231,7 @@ export function TopVerdictAndCards({
       picker.slot === slot &&
       targetCount === undefined
     ) {
-      setPicker(null);
+      closePicker();
       return;
     }
 
@@ -277,6 +267,7 @@ export function TopVerdictAndCards({
     const resolvedSlot =
       firstEmptyInTarget !== -1 ? firstEmptyInTarget : startSlot;
 
+    myCardChainActiveRef.current = false;
     setDesiredBoardSlots(nextTargetCount);
     const nextPicker: ActiveCardPicker = {
       target: 'board',
@@ -345,37 +336,38 @@ export function TopVerdictAndCards({
     setPendingSuit(suit);
 
     if (picker.target === 'my') {
-      onSelectMyCard(picker.slot, candidate);
-      const nextMySlot: 0 | 1 | null =
-        picker.slot === 0 && !hand.myCards[1] ? 1 : null;
-
-      if (nextMySlot !== null) {
+      if (picker.slot === 0) {
+        myCardChainActiveRef.current = true;
         setPicker({
           target: 'my',
-          slot: nextMySlot,
+          slot: 1,
           autoChain: false,
         });
         setPendingRank('A');
         setPendingSuit('s');
+        onSelectMyCard(0, candidate);
         return;
       }
 
+      myCardChainActiveRef.current = false;
       setPicker(null);
+      onSelectMyCard(1, candidate);
       return;
     }
 
+    const limit = picker.targetCount;
     const updatedSlots = [...boardSlotsState];
     updatedSlots[picker.slot] = candidate;
 
     let nextEmptySlot: number | null = null;
-    for (let i = picker.slot + 1; i < picker.targetCount; i++) {
+    for (let i = picker.slot + 1; i < limit; i++) {
       if (!updatedSlots[i]) {
         nextEmptySlot = i;
         break;
       }
     }
     if (nextEmptySlot === null) {
-      for (let i = 0; i < picker.targetCount; i++) {
+      for (let i = 0; i < limit; i++) {
         if (!updatedSlots[i] && i !== picker.slot) {
           nextEmptySlot = i;
           break;
@@ -388,20 +380,20 @@ export function TopVerdictAndCards({
         ? {
             target: 'board',
             slot: nextEmptySlot,
-            targetCount: picker.targetCount,
-            autoChain: nextEmptySlot < picker.targetCount - 1,
+            targetCount: limit,
+            autoChain: nextEmptySlot < limit - 1,
             midHand: picker.midHand,
           }
         : null;
 
     setBoardSlotsState(updatedSlots);
-    setDesiredBoardSlots(picker.targetCount);
+    setDesiredBoardSlots(limit);
     setPicker(nextPickerState);
     if (nextEmptySlot !== null) {
       setPendingRank('A');
       setPendingSuit('s');
     }
-    pushBoardSlotsToStore(updatedSlots, picker.targetCount, picker.midHand);
+    pushBoardSlotsToStore(updatedSlots, limit, picker.midHand);
   }
 
   function clearCurrentPickerSlot() {
@@ -414,21 +406,21 @@ export function TopVerdictAndCards({
       setBoardSlotsState(updatedSlots);
       pushBoardSlotsToStore(updatedSlots, picker.targetCount, false);
     }
-    setPicker(null);
+    closePicker();
   }
 
   function applyBoardPreset(targetCount: 0 | 3 | 4 | 5) {
     setDesiredBoardSlots(targetCount);
     if (targetCount === 0) {
-      setPicker(null);
+      closePicker();
       setIsMidHandSetupActive(false);
       setBoardSlotsState(makeEmptyBoardSlots());
       onSetBoardCards([]);
       return;
     }
 
-    const trimmedSlots = boardSlotsState.map((c, idx) =>
-      idx < targetCount ? c : null
+    const trimmedSlots = Array.from({ length: 5 }, (_, idx) =>
+      idx < targetCount ? (boardSlotsState[idx] ?? null) : null
     );
     setBoardSlotsState(trimmedSlots);
     pushBoardSlotsToStore(trimmedSlots, targetCount);
@@ -448,7 +440,7 @@ export function TopVerdictAndCards({
         activeBoard.length >= 5 ? 5 : activeBoard.length === 4 ? 4 : 3;
       setDesiredBoardSlots(nextCount);
       setIsMidHandSetupActive(false);
-      setPicker(null);
+      closePicker();
       onEnterMidHand(activeBoard.slice(0, 5));
       return;
     }
@@ -483,15 +475,14 @@ export function TopVerdictAndCards({
             ? t('stageRiver')
             : t('stageShowdown');
 
-  const activeModalPicker = picker ?? renderedPicker;
-  const modalContextLabel = activeModalPicker
-    ? activeModalPicker.target === 'my'
+  const modalContextLabel = picker
+    ? picker.target === 'my'
       ? t('pickerContextMy')
-      : activeModalPicker.midHand
+      : picker.midHand
         ? t('pickerContextMidHand')
-        : activeModalPicker.targetCount === 3
+        : picker.targetCount === 3
           ? t('pickerContextFlop')
-          : activeModalPicker.targetCount === 4
+          : picker.targetCount === 4
             ? t('pickerContextTurn')
             : t('pickerContextRiver')
     : '';
@@ -643,7 +634,7 @@ export function TopVerdictAndCards({
           <button
             type="button"
             onClick={() => {
-              setPicker(null);
+              closePicker();
               setDesiredBoardSlots(0);
               setIsMidHandSetupActive(false);
               setBoardSlotsState(makeEmptyBoardSlots());
@@ -661,7 +652,7 @@ export function TopVerdictAndCards({
           <button
             type="button"
             onClick={() => {
-              setPicker(null);
+              closePicker();
               setDesiredBoardSlots(0);
               setIsMidHandSetupActive(false);
               setBoardSlotsState(makeEmptyBoardSlots());
@@ -872,7 +863,7 @@ export function TopVerdictAndCards({
                 onClick={() => {
                   onSelectMyCard(0, null);
                   onSelectMyCard(1, null);
-                  setPicker(null);
+                  closePicker();
                 }}
                 style={{
                   backgroundColor: 'var(--op-bg-surface)',
@@ -987,16 +978,10 @@ export function TopVerdictAndCards({
           </div>
         )}
 
-        {activeModalPicker && (
-          <div
-            className={`fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-md transition-opacity duration-200 ease-out sm:static sm:inset-auto sm:z-auto sm:block sm:bg-transparent sm:p-0 sm:backdrop-blur-none ${
-              pickerVisible
-                ? 'opacity-100'
-                : 'pointer-events-none opacity-0 sm:pointer-events-auto sm:opacity-100'
-            }`}
-          >
+        {picker && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-md sm:static sm:inset-auto sm:z-auto sm:block sm:bg-transparent sm:p-0 sm:backdrop-blur-none">
             <div
-              onClick={() => setPicker(null)}
+              onClick={closePicker}
               className="fixed inset-0 sm:hidden"
               aria-hidden="true"
             />
@@ -1005,17 +990,15 @@ export function TopVerdictAndCards({
                 backgroundColor: 'var(--op-bg-surface)',
                 borderColor: 'var(--op-border-subtle)',
               }}
-              className={`relative z-10 w-full max-w-md space-y-2.5 rounded-2xl border p-3.5 transition-all duration-200 ease-out sm:max-w-none sm:rounded-xl sm:p-3 sm:scale-100 ${
-                pickerVisible ? 'scale-100 opacity-100' : 'scale-95 opacity-0'
-              }`}
+              className="relative z-10 w-full max-w-md space-y-2.5 rounded-2xl border p-3.5 sm:max-w-none sm:rounded-xl sm:p-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold">
                     <span className="truncate">
-                      {activeModalPicker.target === 'my'
-                        ? `${t('pickerMyTitlePrefix')} ${activeModalPicker.slot + 1}`
-                        : `${t('pickerBoardTitlePrefix')} ${activeModalPicker.slot + 1}`}
+                      {picker.target === 'my'
+                        ? `${t('pickerMyTitlePrefix')} ${picker.slot + 1}`
+                        : `${t('pickerBoardTitlePrefix')} ${picker.slot + 1}`}
                     </span>
                     <span
                       style={{
@@ -1031,7 +1014,7 @@ export function TopVerdictAndCards({
                     style={{ color: 'var(--op-text-secondary)' }}
                     className="break-words text-[11px]"
                   >
-                    {activeModalPicker.autoChain
+                    {picker.autoChain
                       ? t('pickerAutoChainHint')
                       : t('pickerSingleHint')}
                   </div>
@@ -1051,7 +1034,7 @@ export function TopVerdictAndCards({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPicker(null)}
+                    onClick={closePicker}
                     style={{
                       backgroundColor: 'var(--op-bg-elevated)',
                       borderColor: 'var(--op-border-subtle)',
@@ -1065,19 +1048,20 @@ export function TopVerdictAndCards({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 sm:hidden">
-                {activeModalPicker.target === 'my'
+                {picker.target === 'my'
                   ? ([0, 1] as const).map((slotIdx) => {
                       const card = hand.myCards[slotIdx];
-                      const isCurrent = activeModalPicker.slot === slotIdx;
+                      const isCurrent = picker.slot === slotIdx;
                       return (
                         <button
                           key={slotIdx}
                           type="button"
                           onClick={() => {
+                            myCardChainActiveRef.current = slotIdx === 0;
                             const nextState: ActiveCardPicker = {
                               target: 'my',
                               slot: slotIdx,
-                              autoChain: slotIdx === 0 && !hand.myCards[1],
+                              autoChain: slotIdx === 0,
                             };
                             setPicker(nextState);
                             syncPickerDraftToSlot(nextState);
@@ -1101,48 +1085,43 @@ export function TopVerdictAndCards({
                         </button>
                       );
                     })
-                  : Array.from(
-                      { length: activeModalPicker.targetCount },
-                      (_, slotIdx) => {
-                        const card = boardSlotsState[slotIdx] ?? null;
-                        const isCurrent = activeModalPicker.slot === slotIdx;
-                        return (
-                          <button
-                            key={slotIdx}
-                            type="button"
-                            onClick={() => {
-                              const nextState: ActiveCardPicker = {
-                                target: 'board',
-                                slot: slotIdx,
-                                targetCount: activeModalPicker.targetCount,
-                                autoChain:
-                                  slotIdx < activeModalPicker.targetCount - 1,
-                                midHand: activeModalPicker.midHand,
-                              };
-                              setPicker(nextState);
-                              syncPickerDraftToSlot(nextState);
-                            }}
-                            style={
-                              isCurrent
-                                ? {
-                                    backgroundColor:
-                                      'var(--op-accent-gold-soft)',
-                                    borderColor: 'var(--op-accent-gold)',
-                                    color: 'var(--op-accent-gold)',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--op-bg-elevated)',
-                                    borderColor: 'var(--op-border-subtle)',
-                                    color: 'var(--op-text-primary)',
-                                  }
-                            }
-                            className="op-tabular rounded-lg border px-2 py-1 text-[11px] font-bold"
-                          >
-                            {slotIdx + 1}: {formatCardText(card)}
-                          </button>
-                        );
-                      }
-                    )}
+                  : Array.from({ length: picker.targetCount }, (_, slotIdx) => {
+                      const card = boardSlotsState[slotIdx] ?? null;
+                      const isCurrent = picker.slot === slotIdx;
+                      return (
+                        <button
+                          key={slotIdx}
+                          type="button"
+                          onClick={() => {
+                            const nextState: ActiveCardPicker = {
+                              target: 'board',
+                              slot: slotIdx,
+                              targetCount: picker.targetCount,
+                              autoChain: slotIdx < picker.targetCount - 1,
+                              midHand: picker.midHand,
+                            };
+                            setPicker(nextState);
+                            syncPickerDraftToSlot(nextState);
+                          }}
+                          style={
+                            isCurrent
+                              ? {
+                                  backgroundColor: 'var(--op-accent-gold-soft)',
+                                  borderColor: 'var(--op-accent-gold)',
+                                  color: 'var(--op-accent-gold)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--op-bg-elevated)',
+                                  borderColor: 'var(--op-border-subtle)',
+                                  color: 'var(--op-text-primary)',
+                                }
+                          }
+                          className="op-tabular rounded-lg border px-2 py-1 text-[11px] font-bold"
+                        >
+                          {slotIdx + 1}: {formatCardText(card)}
+                        </button>
+                      );
+                    })}
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-center">
@@ -1213,7 +1192,7 @@ export function TopVerdictAndCards({
                               ? 'var(--op-accent-gold)'
                               : 'var(--op-border-subtle)',
                           }}
-                          className={`flex min-w-0 h-9 items-center justify-between gap-1 rounded-xl border px-2.5 text-xs font-bold transition ${
+                          className={`flex h-9 min-w-0 items-center justify-between gap-1 rounded-xl border px-2.5 text-xs font-bold transition ${
                             isTaken ? 'cursor-not-allowed opacity-30' : ''
                           }`}
                         >

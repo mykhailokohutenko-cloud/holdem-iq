@@ -1,4 +1,5 @@
 import type {
+  AllInKind,
   Card,
   HandEvent,
   HandParticipant,
@@ -12,6 +13,8 @@ import type {
 } from './types';
 
 export interface BaseProbabilitiesInput {
+  hasFullHand?: boolean;
+  nActive?: number;
   pWinRaw: number;
   pTie: number;
   pLoseRaw: number;
@@ -46,6 +49,8 @@ export interface ContextAndVerdictOutput {
   nActive: number;
   nOpp: number;
   nAiOpp: number;
+  nAiOppDeliberate: number;
+  nAiOppForced: number;
   aiMe: 0 | 1;
   raisesOnStreet: number;
   raiseMultipleLabel: string | null;
@@ -72,6 +77,7 @@ const KAPPA_RE = 0.45;
 const DELTA_RE = 0.55;
 const TAU_RE = 0.75;
 const LAMBDA_AI = 1.75;
+const FORCED_AI_WEIGHT = 0.35;
 const ALPHA_AI = 0.35;
 const PI_MAX = 1.85;
 const G_MAX = 2.8;
@@ -89,8 +95,9 @@ function normSeat(idx: number, nTable: number): number {
 
 function isSeatEligibleForRole(
   seatIndex: number,
-  participants: Record<number, HandParticipant>
+  participants?: Record<number, HandParticipant>
 ): boolean {
+  if (!participants) return true;
   const p = participants[seatIndex];
   if (!p) return true;
   return p.status !== 'eliminated' && p.status !== 'sittingOut';
@@ -99,15 +106,33 @@ function isSeatEligibleForRole(
 export function getNextBtnSeat(
   currentBtn: number,
   nTable: number,
-  participants?: Record<number, HandParticipant>
+  participantsOrEliminated?:
+    | Record<number, HandParticipant>
+    | ReadonlySet<number>
+    | readonly number[]
 ): number {
   const safe = Math.max(2, Math.min(15, Math.trunc(nTable)));
   const start = normSeat(currentBtn, safe);
 
-  if (!participants) {
+  if (!participantsOrEliminated) {
     return (start + 1) % safe;
   }
 
+  if (
+    participantsOrEliminated instanceof Set ||
+    Array.isArray(participantsOrEliminated)
+  ) {
+    const elimSet = new Set<number>(participantsOrEliminated);
+    for (let step = 1; step <= safe; step++) {
+      const candidate = (start + step) % safe;
+      if (!elimSet.has(candidate)) {
+        return candidate;
+      }
+    }
+    return (start + 1) % safe;
+  }
+
+  const participants = participantsOrEliminated as Record<number, HandParticipant>;
   for (let step = 1; step <= safe; step++) {
     const candidate = (start + step) % safe;
     if (isSeatEligibleForRole(candidate, participants)) {
@@ -145,20 +170,47 @@ export function computeSeatPositions(
   btnSeat: number,
   mySeat: number | null,
   street: Street,
-  participants?: Record<number, HandParticipant>
+  participantsOrEliminated?:
+    | Record<number, HandParticipant>
+    | ReadonlySet<number>
 ): SeatPositionsResult {
   const safe = Math.max(2, Math.min(15, Math.trunc(nTable)));
   const btn = normSeat(btnSeat, safe);
 
+  let participantsMap: Record<number, HandParticipant> | undefined;
+  if (participantsOrEliminated && !(participantsOrEliminated instanceof Set)) {
+    participantsMap = participantsOrEliminated as Record<number, HandParticipant>;
+  } else if (participantsOrEliminated instanceof Set) {
+    participantsMap = {};
+    for (const elimIdx of participantsOrEliminated) {
+      participantsMap[elimIdx] = {
+        seatIndex: elimIdx,
+        playerId: `seat-${elimIdx}`,
+        status: 'eliminated',
+      };
+    }
+  }
+
+  const eligibleSeats: number[] = [];
+  for (let i = 0; i < safe; i++) {
+    if (isSeatEligibleForRole(i, participantsMap)) {
+      eligibleSeats.push(i);
+    }
+  }
+  const isHeadsUp = eligibleSeats.length === 2;
+
   let sb: number;
   let bb: number;
 
-  if (participants) {
-    sb = findNextEligibleSeat(btn, safe, participants);
-    bb = findNextEligibleSeat(sb, safe, participants, new Set([sb]));
+  if (isHeadsUp) {
+    sb = btn;
+    bb = eligibleSeats.find((s) => s !== btn) ?? normSeat(btn + 1, safe);
+  } else if (participantsMap) {
+    sb = findNextEligibleSeat(btn, safe, participantsMap);
+    bb = findNextEligibleSeat(sb, safe, participantsMap, new Set([sb]));
   } else {
-    sb = (btn + 1) % safe;
-    bb = (btn + 2) % safe;
+    sb = normSeat(btn + 1, safe);
+    bb = normSeat(btn + 2, safe);
   }
 
   if (mySeat == null || mySeat < 0 || mySeat >= safe) {
@@ -172,14 +224,17 @@ export function computeSeatPositions(
   }
 
   const safeMy = Math.trunc(mySeat);
-  const myRelPos = (((safeMy - btn) % safe) + safe) % safe;
+  const myRelPos = normSeat(safeMy - btn, safe);
 
   let posOrder: number;
   if (street === 'Pre') {
-    posOrder =
-      myRelPos === 2
-        ? safe
-        : (((myRelPos - 3) % safe) + safe) % safe + 1;
+    if (isHeadsUp) {
+      posOrder = safeMy === bb ? safe : 1;
+    } else {
+      posOrder = safeMy === bb ? safe : normSeat(myRelPos - 3, safe) + 1;
+    }
+  } else if (isHeadsUp) {
+    posOrder = safeMy === btn ? safe : 1;
   } else {
     posOrder = myRelPos === 0 ? safe : myRelPos;
   }
@@ -233,12 +288,27 @@ function isAggressiveAction(action: PlayerAction): boolean {
   return action === 'RAISE' || action === 'ALL_IN';
 }
 
+function getAllInFactor(kind?: AllInKind | null): number {
+  return kind === 'forced' ? FORCED_AI_WEIGHT : LAMBDA_AI;
+}
+
 export function evaluateContextAndVerdict(
   input: EvaluateContextInput
 ): ContextAndVerdictOutput {
   const nTable = Math.max(2, Math.min(15, Math.trunc(input.nTable)));
   const activeStreet: Exclude<Street, 'Showdown'> =
     input.street === 'Showdown' ? 'River' : input.street;
+
+  const allEntries = Object.values(input.participants);
+  const nonEliminatedEntries =
+    allEntries.length > 0
+      ? allEntries.filter(
+          (p) => p.status !== 'eliminated' && p.status !== 'sittingOut'
+        )
+      : [];
+
+  const nonEliminatedCount =
+    allEntries.length > 0 ? nonEliminatedEntries.length : nTable;
 
   const positions = computeSeatPositions(
     nTable,
@@ -248,19 +318,26 @@ export function evaluateContextAndVerdict(
     input.participants
   );
 
-  const activeParticipants = Object.values(input.participants).filter(
-    (p) => p.status === 'active'
-  );
+  const activeParticipants =
+    nonEliminatedCount < 2
+      ? []
+      : Object.values(input.participants).filter((p) => p.status === 'active');
 
-  const nActive = clamp(
-    activeParticipants.length > 0 ? activeParticipants.length : nTable,
-    2,
-    nTable
-  );
+  const fallbackActive = input.probabilities.nActive ?? nonEliminatedCount;
+  const nActive =
+    nonEliminatedCount < 2
+      ? 2
+      : clamp(
+          activeParticipants.length > 0 ? activeParticipants.length : fallbackActive,
+          2,
+          Math.min(nTable, nonEliminatedCount)
+        );
   const nOpp = Math.max(1, nActive - 1);
 
   const aiMe: 0 | 1 =
-    input.mySeat != null && input.participants[input.mySeat]?.isAllIn
+    input.mySeat != null &&
+    input.participants[input.mySeat]?.status === 'active' &&
+    input.participants[input.mySeat]?.isAllIn
       ? 1
       : 0;
 
@@ -268,7 +345,10 @@ export function evaluateContextAndVerdict(
     (p) => input.mySeat == null || p.seatIndex !== input.mySeat
   );
 
-  const nAiOpp = activeOppParticipants.filter((p) => Boolean(p.isAllIn)).length;
+  const aiOpps = activeOppParticipants.filter((p) => Boolean(p.isAllIn));
+  const nAiOpp = aiOpps.length;
+  const nAiOppDeliberate = aiOpps.filter((p) => p.allInKind !== 'forced').length;
+  const nAiOppForced = aiOpps.filter((p) => p.allInKind === 'forced').length;
 
   const streetEvents = input.events.filter((ev) => ev.street === activeStreet);
   const raiseEventsOnStreet = streetEvents.filter((ev) =>
@@ -277,24 +357,20 @@ export function evaluateContextAndVerdict(
   const raisesOnStreet = raiseEventsOnStreet.length;
   const raiseMultipleLabel = computeRaiseMultipleLabel(raisesOnStreet);
 
-  // Отделяем рейзы/ALL-IN от соперников от собственных агрессивных действий игрока «Я»
-  const oppRaiseEventsOnStreet = raiseEventsOnStreet.filter(
-    (ev) => input.mySeat == null || ev.seatIndex !== input.mySeat
-  );
-
   let raisePressureSum = 0;
   let afterMeRaisePressureSum = 0;
   let afterMeRaisesCount = 0;
   let gOppRaiseTerm = 0;
 
-  oppRaiseEventsOnStreet.forEach((ev, idx) => {
+  raiseEventsOnStreet.forEach((ev, idx) => {
     const m = idx + 1;
     const psiEscal = computeRaiseEscalationMultiplier(m);
     const relW = getRelOrderWeight(ev.relOrder);
     const mem = input.playerMemoriesById?.[ev.playerId];
     const phi = mem ? clamp(mem.phi, -1, 1) : 0;
     const mu = Math.exp(0.35 * phi);
-    const allInBoost = ev.action === 'ALL_IN' ? LAMBDA_AI : 1.0;
+    const allInBoost =
+      ev.action === 'ALL_IN' ? getAllInFactor(ev.allInKind) : 1.0;
 
     const wRe = psiEscal * relW * mu * allInBoost;
     raisePressureSum += wRe;
@@ -304,16 +380,20 @@ export function evaluateContextAndVerdict(
       afterMeRaisesCount += 1;
     }
 
-    const dampedEscal = Math.pow(psiEscal, TAU_RE);
-    gOppRaiseTerm += 0.22 * relW * mu * dampedEscal * allInBoost;
+    const isActiveOppEvent =
+      input.mySeat == null || ev.seatIndex !== input.mySeat;
+    if (isActiveOppEvent) {
+      const dampedEscal = Math.pow(psiEscal, TAU_RE);
+      gOppRaiseTerm += 0.22 * relW * mu * dampedEscal * allInBoost;
+    }
   });
 
   let gOppCallTerm = 0;
   for (const ev of streetEvents) {
-    if (ev.action !== 'CHECK_CALL') continue;
-    const isActiveOppEvent =
-      input.mySeat == null || ev.seatIndex !== input.mySeat;
-    if (!isActiveOppEvent) continue;
+    const isCallEvent =
+      ev.action === 'CALL' ||
+      (ev.action === 'CHECK_CALL' && ev.facingRaise === 1);
+    if (!isCallEvent || ev.facingRaise !== 1) continue;
     const mem = input.playerMemoriesById?.[ev.playerId];
     const phi = mem ? clamp(mem.phi, -1, 1) : 0;
     gOppCallTerm += 0.06 * getRelOrderWeight(ev.relOrder) * (1 + 0.2 * phi);
@@ -348,13 +428,11 @@ export function evaluateContextAndVerdict(
     nAiOpp > 0
       ? streetW *
         ALPHA_AI *
-        activeOppParticipants
-          .filter((p) => Boolean(p.isAllIn))
-          .reduce((acc, p) => {
-            const mem = input.playerMemoriesById?.[p.playerId];
-            const phi = mem ? clamp(mem.phi, -1, 1) : 0;
-            return acc + LAMBDA_AI * Math.exp(0.35 * phi);
-          }, 0)
+        aiOpps.reduce((acc, p) => {
+          const mem = input.playerMemoriesById?.[p.playerId];
+          const phi = mem ? clamp(mem.phi, -1, 1) : 0;
+          return acc + getAllInFactor(p.allInKind) * Math.exp(0.35 * phi);
+        }, 0)
       : 0;
 
   const tablePressureEff = clamp(
@@ -369,13 +447,17 @@ export function evaluateContextAndVerdict(
     G_MAX
   );
 
-  const hasOppRaiseOrAllIn = oppRaiseEventsOnStreet.length > 0 || nAiOpp > 0;
-  const facingRaise: 0 | 1 = hasOppRaiseOrAllIn ? 1 : 0;
+  const hasRaiseOnStreet =
+    raisesOnStreet > 0 ||
+    streetEvents.some((ev) => ev.facingRaise === 1) ||
+    nAiOpp > 0;
+  const facingRaise: 0 | 1 = hasRaiseOnStreet ? 1 : 0;
   const canFreeCheck: boolean = facingRaise === 0 && aiMe === 0;
 
   const multiAllInPenalty =
     nAiOpp > 1 ? 0.05 * Math.max(0, nAiOpp - 1) : 0;
 
+  const hasFullHand = input.probabilities.hasFullHand ?? true;
   const pTie = clamp(input.probabilities.pTie, 0, 1);
   const pWinRaw = clamp(input.probabilities.pWinRaw, 0, 1 - pTie);
 
@@ -426,7 +508,7 @@ export function evaluateContextAndVerdict(
     ).toFixed(1)
   );
 
-  const monsterBoost = hasMonsterCombo || myHandStrengthPct >= 80 ? 0.18 : 0;
+  const monsterBoost = hasMonsterCombo || myHandStrengthPct >= 82 ? 0.16 : 0;
   const eBase = pWinAdj + pTie / Math.max(1, nActive);
   const eEff = clamp(
     eBase + drawLambda * pDrawPlus * (1 - eBase) + monsterBoost,
@@ -441,43 +523,39 @@ export function evaluateContextAndVerdict(
       : 0;
 
   const thetaCall = clamp(
-    0.36 / Math.sqrt(Math.max(2, nActive)) +
+    0.42 / Math.sqrt(Math.max(2, nActive)) +
       0.1 * tablePressureEff +
       deltaThetaAi +
       (facingRaise === 1 ? 0.24 : 0) -
       0.08 * (positions.posScore - 0.5),
     0.08,
-    0.65
+    0.68
   );
 
   const thetaRaise = clamp(
-    0.78 / Math.sqrt(Math.max(2, nActive)) +
-      0.12 * tablePressureEff +
+    1.15 / Math.sqrt(Math.max(2, nActive)) +
+      0.14 * tablePressureEff +
       deltaThetaAi +
       (facingRaise === 1 ? 0.26 : 0) -
       0.08 * (positions.posScore - 0.5),
-    thetaCall + 0.14,
-    0.85
+    thetaCall + 0.18,
+    0.88
   );
 
   const thetaAllIn = clamp(thetaRaise + 0.14, 0.58, 0.95);
 
   const hasIncompleteMyCards =
-    input.myCards != null && (!input.myCards[0] || !input.myCards[1]);
+    !hasFullHand ||
+    (input.myCards != null && (!input.myCards[0] || !input.myCards[1]));
 
   const isDominantNoRaise =
     !hasIncompleteMyCards &&
     facingRaise === 0 &&
-    (pWinRaw >= 0.48 || (activeStreet === 'Pre' && eEff >= thetaRaise * 0.92));
+    (pWinRaw >= 0.55 || hasMonsterCombo || myHandStrengthPct >= 80);
 
   const isStrongMonsterHand =
     !hasIncompleteMyCards &&
-    (hasMonsterCombo || myHandStrengthPct >= 75 || pWinAdj >= 0.58);
-
-  const canValueRaiseWithoutMonster =
-    !hasIncompleteMyCards &&
-    eEff >= thetaRaise &&
-    (pWinAdj >= 0.16 || myHandStrengthPct >= 35);
+    (hasMonsterCombo || myHandStrengthPct >= 78 || pWinAdj >= 0.62);
 
   let action: VerdictAction;
   let reasonCode: string;
@@ -503,15 +581,15 @@ export function evaluateContextAndVerdict(
         'Карты «Я» указаны не полностью: при отсутствии рейза можно бесплатно посмотреть следующий шаг.';
     }
   } else if (
-    (canValueRaiseWithoutMonster || isDominantNoRaise || isStrongMonsterHand) &&
-    (facingRaise === 0 || (nAiOpp === 0 && tablePressureEff < PI_MAX * 0.85))
+    (eEff >= thetaRaise || isDominantNoRaise || isStrongMonsterHand) &&
+    (facingRaise === 0 || (nAiOpp === 0 && tablePressureEff < PI_MAX * 0.8))
   ) {
     action = 'RAISE';
     reasonCode = facingRaise === 1 ? 'RERAISE_VALUE' : 'STRONG_EQUITY_RAISE';
     reasonText =
       facingRaise === 1
         ? `Сила руки и потенциал (${Math.max(eEff * 100, myHandStrengthPct).toFixed(1)}%) позволяют ответить повышением с учётом позиции и стола.`
-        : `Высокая сила руки и потенциал (${Math.max(eEff * 100, myHandStrengthPct).toFixed(1)}%) против ${nOpp} соперников — выгодно поднять.`;
+        : `Высокая сила руки и шансы на победу (${Math.max(eEff * 100, myHandStrengthPct).toFixed(1)}%) против ${nOpp} соперников — выгодно поднять.`;
   } else if (facingRaise === 1 || nAiOpp > 0) {
     if (eEff >= thetaCall || isStrongMonsterHand) {
       action = 'CALL';
@@ -528,18 +606,21 @@ export function evaluateContextAndVerdict(
           ? `Сила руки (${(eEff * 100).toFixed(1)}%) ниже порога колла против ALL-IN соперника.`
           : `Давление рейзов и угроза соперников превышают текущую силу и потенциал руки (${(eEff * 100).toFixed(1)}%).`;
     }
+  } else if (canFreeCheck) {
+    action = 'CHECK';
+    reasonCode = eEff >= thetaCall ? 'CONTROL_CHECK' : 'FREE_CHECK_WEAK';
+    reasonText =
+      eEff >= thetaCall
+        ? 'Рейза нет — можно сделать бесплатный чек и контролировать развитие борда без лишнего риска.'
+        : 'Рейза нет — бесплатный чек позволяет увидеть следующую карту без потери фишек.';
+  } else if (eEff >= thetaCall) {
+    action = 'CALL';
+    reasonCode = 'CALL_PREFLOP_ENTRY';
+    reasonText = `Шансов (${(eEff * 100).toFixed(1)}%) достаточно для входа в раздачу.`;
   } else {
-    if (eEff >= thetaCall || isStrongMonsterHand) {
-      action = 'CHECK';
-      reasonCode = 'CONTROL_CHECK';
-      reasonText =
-        'Рейза нет — можно сделать бесплатный чек и контролировать развитие борда без лишнего риска.';
-    } else {
-      action = 'CHECK';
-      reasonCode = 'FREE_CHECK_WEAK';
-      reasonText =
-        'Рейза нет — бесплатный чек позволяет увидеть следующую карту без потери фишек.';
-    }
+    action = 'FOLD';
+    reasonCode = 'FOLD_LOW_EQUITY';
+    reasonText = `Шансы (${(eEff * 100).toFixed(1)}%) ниже порога входа с учётом позиции и числа участников.`;
   }
 
   const suggestAllInSlash =
@@ -550,10 +631,16 @@ export function evaluateContextAndVerdict(
 
   const boardCount = input.boardCards?.length ?? 0;
   const boardBaseThreat =
-    boardCount >= 5 ? 0.24 : boardCount === 4 ? 0.2 : boardCount === 3 ? 0.16 : 0.12;
+    boardCount >= 5
+      ? 0.24
+      : boardCount === 4
+        ? 0.2
+        : boardCount === 3
+          ? 0.16
+          : 0.12;
   const perOppThreat = clamp(
     boardBaseThreat +
-      0.06 * Math.min(3, oppRaiseEventsOnStreet.length) +
+      0.06 * Math.min(3, raisesOnStreet) +
       0.16 * Math.min(2, nAiOpp) +
       0.05 * clamp(gOppEff, -0.5, 1.5),
     0.04,
@@ -584,8 +671,7 @@ export function evaluateContextAndVerdict(
   const afterMe: string[] = [];
 
   if (input.mySeat != null) {
-    const myOrder =
-      (((input.mySeat - positions.btn) % nTable) + nTable) % nTable;
+    const myOrder = (((input.mySeat - positions.btn) % nTable) + nTable) % nTable;
     for (const idx of activeSeatIndices) {
       if (idx === input.mySeat) continue;
       const order = (((idx - positions.btn) % nTable) + nTable) % nTable;
@@ -615,7 +701,11 @@ export function evaluateContextAndVerdict(
     raisesOnStreet > 0
       ? `Рейзов на улице: ${raisesOnStreet} (${raiseMultipleLabel ?? 'x2'}, множитель ×${computeRaiseEscalationMultiplier(raisesOnStreet).toFixed(2)})`
       : 'Рейзов на текущей улице нет',
-    ...(nAiOpp > 0 ? [`ALL-IN у соперников: ${nAiOpp}`] : []),
+    ...(nAiOpp > 0
+      ? [
+          `ALL-IN у соперников: ${nAiOpp} (осознанных: ${nAiOppDeliberate}, вынужденных: ${nAiOppForced})`,
+        ]
+      : []),
     profileNote,
   ];
 
@@ -632,6 +722,8 @@ export function evaluateContextAndVerdict(
     nActive,
     nOpp,
     nAiOpp,
+    nAiOppDeliberate,
+    nAiOppForced,
     aiMe,
     raisesOnStreet,
     raiseMultipleLabel,
