@@ -16,3 +16,7 @@ ios/App/build/
 ios/App/DerivedData/
 *.xcuserdata
 *.xcworkspace/xcuserdata/
+__pycache__/
+*.py[cod]
+dist/
+node_modules/
